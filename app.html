@@ -1732,16 +1732,32 @@
         const qrLockKey = "LOCK_" + cleanCode.replace(/[^a-zA-Z0-9_-]/g, "_");
         const lockUrl = `${RTDB_URL}/pos_display/qr_locks/${qrLockKey}.json`;
 
+        const thaiNowObj = new Date(Date.now() + 7 * 3600 * 1000);
+        const todayDateKey = `${thaiNowObj.getUTCFullYear()}-${String(thaiNowObj.getUTCMonth() + 1).padStart(2, '0')}-${String(thaiNowObj.getUTCDate()).padStart(2, '0')}`;
+        const todayScannerUrl = `${RTDB_URL}/pos_display/today_scanners/${todayDateKey}/${globalUserId}.json`;
+
         let activeScreenTs = null;
         let autoResetTs = null;
+        let todayScanRec = null;
+        let memberInfoRes = null;
         let lockRes = null;
         try {
-          [activeScreenTs, autoResetTs, lockRes] = await Promise.all([
+          [activeScreenTs, autoResetTs, todayScanRec, memberInfoRes, lockRes] = await Promise.all([
             !isLinkMode
               ? fetch(`${RTDB_URL}/pos_display/timestamp.json`, { cache: "no-store" }).then(r => r.json()).catch(() => null)
               : Promise.resolve(null),
             !isLinkMode
               ? fetch(`${RTDB_URL}/pos_display/auto_reset_ts.json`, { cache: "no-store" }).then(r => r.json()).catch(() => null)
+              : Promise.resolve(null),
+            !isRedeem
+              ? fetch(todayScannerUrl, { cache: "no-store" }).then(r => r.json()).catch(() => null)
+              : Promise.resolve(null),
+            !isRedeem
+              ? fetch(`${API_URL}/api/get-member?userId=${globalUserId}&t=${Date.now()}`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ bypassCache: true })
+                }).then(r => r.json()).catch(() => null)
               : Promise.resolve(null),
             fetch(lockUrl, {
               method: "PUT",
@@ -1769,7 +1785,7 @@
 
         if (lockRes.status === 412) {
           const existingLock = await lockRes.json().catch(() => null);
-          if (!existingLock || existingLock.claimedBy !== globalUserId) {
+          if (!existingLock || existingLock.claimedBy !== globalUserId || existingLock.status === "rejected") {
             showMinimalAlert('❌', 'คิวอาร์โค้ดถูกใช้แล้ว', 'คิวอาร์โค้ดนี้มีผู้สแกนรับสิทธิ์ไปแล้วค่ะ (1 คิวอาร์โค้ด สแกนได้ 1 ท่านเท่านั้น)', 'ตกลง', true);
             return;
           } else if (existingLock.status === "claiming" && (Date.now() - (existingLock.timestamp || 0) < 15000)) {
@@ -1792,8 +1808,99 @@
           return;
         }
 
-        const response = await fetch(`${API_URL}?action=${actionParam}&userId=${globalUserId}&idToken=${idToken || ''}&name=${cleanedName}&shopCode=${encodeURIComponent(cleanCode)}`);
-        const data = await response.json();
+        // 🚨 ตรวจสอบว่าลูกค้าสแกนรับแต้มซ้ำในวันนี้หรือไม่
+        let todayEarnCount = (todayScanRec && todayScanRec.count) ? Number(todayScanRec.count) : 0;
+        if (!isRedeem && memberInfoRes && memberInfoRes.status === "success" && Array.isArray(memberInfoRes.data?.history)) {
+          const histTodayCount = memberInfoRes.data.history.filter(tx => {
+            if (tx.type !== "earn" || !tx.timestamp) return false;
+            const txThai = new Date(new Date(tx.timestamp).getTime() + 7 * 3600 * 1000);
+            const txKey = `${txThai.getUTCFullYear()}-${String(txThai.getUTCMonth() + 1).padStart(2, '0')}-${String(txThai.getUTCDate()).padStart(2, '0')}`;
+            return txKey === todayDateKey;
+          }).length;
+          todayEarnCount = Math.max(todayEarnCount, histTodayCount);
+        }
+
+        let baristaApproved = false;
+        if (!isRedeem && !isLinkMode && todayEarnCount >= 1) {
+          const qrPtsReq = parseInt(codeParts[1]) || parseInt(codeParts[0]) || 1;
+          const approvalId = "APR-" + Date.now() + "-" + Math.floor(100 + Math.random() * 900);
+          try {
+            await fetch(`${RTDB_URL}/kds_orders/${approvalId}.json`, {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                id: approvalId,
+                customerName: globalUserName || "ลูกค้า",
+                userId: globalUserId,
+                item: `สแกนซ้ำครั้งที่ ${todayEarnCount + 1} ของวันนี้ (ขอรับ +${qrPtsReq} แต้ม)`,
+                pointsRequested: qrPtsReq,
+                todayScanCount: todayEarnCount + 1,
+                status: "pending",
+                decision: "pending",
+                type: "scan_approval",
+                timestamp: Date.now()
+              })
+            });
+
+            const decision = await new Promise((resolve) => {
+              let settled = false;
+              const finish = (val) => {
+                if (settled) return;
+                settled = true;
+                try { firebase.database().ref('kds_orders/' + approvalId + '/decision').off(); } catch(e) {}
+                clearTimeout(timeoutId);
+                resolve(val);
+              };
+
+              try {
+                firebase.database().ref('kds_orders/' + approvalId + '/decision').on('value', (snap) => {
+                  const val = snap.val();
+                  if (val === 'approved' || val === 'auto_approved' || val === 'rejected') {
+                    finish(val);
+                  }
+                });
+              } catch (e) {}
+
+              const timeoutId = setTimeout(() => {
+                fetch(`${RTDB_URL}/kds_orders/${approvalId}.json`, {
+                  method: "PATCH",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ decision: "auto_approved", status: "completed", decidedAt: Date.now() })
+                }).catch(() => {});
+                finish('auto_approved');
+              }, 10500);
+            });
+
+            if (decision === 'rejected') {
+              fetch(lockUrl, {
+                method: "PATCH",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ status: "rejected", rejectedAt: Date.now() })
+              }).catch(() => {});
+              const resetTs = Date.now();
+              fetch("https://kub-backend.nan23082526.workers.dev/api/pos-update", {
+                method: "POST",
+                headers: { "Content-Type": "application/json", "X-Admin-PIN": "2026" },
+                body: JSON.stringify({ mode: "points", points: 1, timestamp: resetTs, pin: "2026" })
+              }).catch(() => {});
+              Swal.close();
+              switchTab('home');
+              await fetchMemberData();
+              return;
+            }
+            baristaApproved = true;
+          } catch (aprErr) {
+            console.warn("Approval check fallback:", aprErr);
+          }
+        }
+
+        let response = await fetch(`${API_URL}?action=${actionParam}&userId=${globalUserId}&idToken=${idToken || ''}&name=${cleanedName}&shopCode=${encodeURIComponent(cleanCode)}${baristaApproved ? '&approved=1' : ''}`);
+        let data = await response.json();
+        if (baristaApproved && data.status === "cooldown" && (data.remain || 0) <= 25) {
+          await new Promise(r => setTimeout(r, ((data.remain || 5) + 1) * 1000));
+          response = await fetch(`${API_URL}?action=${actionParam}&userId=${globalUserId}&idToken=${idToken || ''}&name=${cleanedName}&shopCode=${encodeURIComponent(cleanCode)}&approved=1`);
+          data = await response.json();
+        }
         const isEN = data.lang === "EN";
 
         if (data.status === "success") {
@@ -1802,23 +1909,34 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ status: "completed", completedAt: Date.now() })
           }).catch(() => {});
+          if (!isRedeem) {
+            fetch(todayScannerUrl, {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ count: todayEarnCount + 1, lastScanAt: Date.now(), name: globalUserName || "Customer" })
+            }).catch(() => {});
+          }
 
           if (!isLinkMode) {
             const resetTs = Date.now();
-            fetch(`${RTDB_URL}/pos_display/auto_reset_ts.json`, {
-              method: "PUT",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify(resetTs)
-            }).catch(() => {});
-            const resetToOnePoint = () => {
+            const targetMode = isRedeem ? "idle" : "points";
+            const targetPts = isRedeem ? 0 : 1;
+            if (!isRedeem) {
+              fetch(`${RTDB_URL}/pos_display/auto_reset_ts.json`, {
+                method: "PUT",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(resetTs)
+              }).catch(() => {});
+            }
+            const resetScreenAfterScan = () => {
               fetch("https://kub-backend.nan23082526.workers.dev/api/pos-update", {
                 method: "POST",
                 headers: { "Content-Type": "application/json", "X-Admin-PIN": "2026" },
-                body: JSON.stringify({ mode: "points", points: 1, timestamp: resetTs, pin: "2026" })
+                body: JSON.stringify({ mode: targetMode, points: targetPts, timestamp: resetTs, pin: "2026" })
               }).catch(() => {});
             };
-            resetToOnePoint();
-            setTimeout(resetToOnePoint, 350);
+            resetScreenAfterScan();
+            setTimeout(resetScreenAfterScan, 350);
           }
 
           try { if (navigator.vibrate) navigator.vibrate([100, 50, 150]); } catch(e) {}

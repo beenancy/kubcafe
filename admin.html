@@ -612,7 +612,69 @@
 
       const safeCustomerName = escapeHtml(order.customerName);
 
-      if (isOnline) {
+      if (isApproval) {
+        if ((order.decision && order.decision !== 'pending') || (Date.now() - (order.timestamp || 0) > 15000)) {
+          db.ref('kds_orders').child(dbKey).update({ status: 'completed' }).catch(() => {});
+          return;
+        }
+        window.lastApprovalShownForUser = window.lastApprovalShownForUser || {};
+        if (order.userId) window.lastApprovalShownForUser[order.userId] = Date.now();
+
+        const safeItem = escapeHtml(order.item || 'ขอสแกนรับแต้มซ้ำในวันนี้');
+        toast.innerHTML = `
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+            <div class="kds-toast-title" style="margin: 0; font-size: 15px; color: #D32F2F; font-weight: 900;">🚨 ลูกค้าสแกนซ้ำ! ยืนยันให้แต้มไหม?</div>
+            <div class="apr-timer-badge" style="background: #FFEBEE; color: #D32F2F; font-size: 12px; font-weight: 900; padding: 3px 9px; border-radius: 10px; border: 1px solid #FFCDD2;">⏳ 10s</div>
+          </div>
+          <div class="kds-toast-desc" style="font-size: 13.5px; color: #4A3F35; margin-bottom: 5px;">
+            👤 ลูกค้า: <b style="color: #E65100; font-size: 15px;">${safeCustomerName}</b>
+          </div>
+          <div style="background: #FFF8E1; border: 1px solid #FFE082; border-radius: 8px; padding: 6px 10px; font-size: 12.5px; font-weight: 700; color: #E65100; margin-bottom: 10px;">
+            ⚠️ ${safeItem}
+          </div>
+          <div style="display: flex; gap: 8px;">
+            <button type="button" class="btn-apr-ok" style="flex: 1; background: #2E7D32; color: white; border: none; padding: 11px 8px; border-radius: 10px; font-size: 13px; font-weight: 800; cursor: pointer; box-shadow: 0 4px 10px rgba(46, 125, 50, 0.25); touch-action: manipulation;">
+              ✅ OK ให้แต้ม (10)
+            </button>
+            <button type="button" class="btn-apr-no" style="flex: 1; background: #C62828; color: white; border: none; padding: 11px 8px; border-radius: 10px; font-size: 13px; font-weight: 800; cursor: pointer; box-shadow: 0 4px 10px rgba(198, 40, 40, 0.25); touch-action: manipulation;">
+              ❌ NO ไม่ให้แต้ม
+            </button>
+          </div>
+        `;
+
+        let remainSec = 10;
+        let resolved = false;
+        const timerBadge = toast.querySelector('.apr-timer-badge');
+        const okBtn = toast.querySelector('.btn-apr-ok');
+        const noBtn = toast.querySelector('.btn-apr-no');
+
+        const resolveApproval = (decisionVal) => {
+          if (resolved) return;
+          resolved = true;
+          clearInterval(aprInterval);
+          if (navigator.vibrate) { try { navigator.vibrate(25); } catch(e) {} }
+          db.ref('kds_orders').child(dbKey).update({
+            decision: decisionVal,
+            status: 'completed',
+            decidedAt: Date.now()
+          }).catch(() => {});
+          toast.style.animation = "slideDown 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275) reverse forwards";
+          setTimeout(() => toast.remove(), 300);
+        };
+
+        const aprInterval = setInterval(() => {
+          remainSec--;
+          if (remainSec > 0) {
+            if (timerBadge) timerBadge.innerText = `⏳ ${remainSec}s`;
+            if (okBtn) okBtn.innerText = `✅ OK ให้แต้ม (${remainSec})`;
+          } else {
+            resolveApproval('auto_approved');
+          }
+        }, 1000);
+
+        okBtn.onclick = (e) => { e.stopPropagation(); resolveApproval('approved'); };
+        noBtn.onclick = (e) => { e.stopPropagation(); resolveApproval('rejected'); };
+      } else if (isOnline) {
         const itemsHtml = (order.items || []).map(it => {
           const topStr = it.toppings && it.toppings.length > 0 ? ` +${it.toppings.join(', ')}` : '';
           const noteStr = it.note ? ` [📝 ${it.note}]` : '';
@@ -635,6 +697,10 @@
           <button class="btn-complete-online" onclick="completeOnlineOrder('${order.id}', '${dbKey}', this)" style="width: 100%; background: #7A8B62; color: white; border: none; padding: 11px; border-radius: 10px; font-size: 13px; font-weight: 800; cursor: pointer; box-shadow: 0 4px 10px rgba(122, 139, 98, 0.3); touch-action: manipulation;">🔔 เครื่องดื่มเสร็จแล้ว (ส่ง LINE แจ้งลูกค้า)</button>
         `;
       } else {
+        if (isDup && order.userId && window.lastApprovalShownForUser && (Date.now() - (window.lastApprovalShownForUser[order.userId] || 0) < 25000)) {
+          db.ref('kds_orders').child(dbKey).update({ status: 'completed' }).catch(() => {});
+          return;
+        }
         let iconPrefix = '🎁 ';
         if (isChat) iconPrefix = '';
         if (isDup) iconPrefix = '⚠️ ';
