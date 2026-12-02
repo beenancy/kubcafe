@@ -20,6 +20,7 @@
 
   <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-app.js"></script>
   <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-database.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrious/4.0.2/qrious.min.js"></script>
   
   <style>
     :root {
@@ -565,35 +566,72 @@
     let timerInterval;
 
     let lastHash = "";
+    let lastKnownTs = null;
+    let isFetchingDisplayState = false;
+    const RTDB_POS_BASE = "https://kub-cafe-pos-default-rtdb.asia-southeast1.firebasedatabase.app/pos_display";
 
-    db.ref('pos_display').on('value', (snapshot) => {
-      const data = snapshot.val();
-      if (!data) return;
-      handleStateUpdate(data);
-    });
+    // ⚡ สร้างรูป QR Code ในเครื่อง iPad ทันที (< 5ms) ไม่ต้องรอเว็บนอก api.qrserver.com
+    function buildQrSrc(qrText) {
+      try {
+        if (typeof QRious === "function") {
+          return new QRious({ value: qrText, size: 340, level: "M" }).toDataURL("image/png");
+        }
+      } catch (e) {}
+      return `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(qrText)}`;
+    }
 
-    // 🌐 ระบบเช็กอัปเดตสำรองผ่าน REST API แบบ Lightweight (ดึงเฉพาะ 4 ฟิลด์หลัก ~80 bytes แทนการโหลดทั้งก้อน 212KB)
-    function pollDatabaseFallback() {
-      const base = "https://kub-cafe-pos-default-rtdb.asia-southeast1.firebasedatabase.app/pos_display";
+    // 🌐 ดึงเฉพาะ 4 ฟิลด์สถานะหน้าจอ (~80 bytes แทนการโหลดทั้งก้อน 250KB ที่มีรูปเมนู/ล็อก/ประวัติสแกน)
+    function fetchLightweightDisplayState(forceReconnect = false) {
+      if (isFetchingDisplayState) return;
+      isFetchingDisplayState = true;
       Promise.all([
-        fetch(base + "/mode.json", { cache: "no-store" }).then(r => r.json()),
-        fetch(base + "/points.json", { cache: "no-store" }).then(r => r.json()),
-        fetch(base + "/timestamp.json", { cache: "no-store" }).then(r => r.json()),
-        fetch(base + "/hash.json", { cache: "no-store" }).then(r => r.json())
+        fetch(RTDB_POS_BASE + "/mode.json", { cache: "no-store" }).then(r => r.json()),
+        fetch(RTDB_POS_BASE + "/points.json", { cache: "no-store" }).then(r => r.json()),
+        fetch(RTDB_POS_BASE + "/timestamp.json", { cache: "no-store" }).then(r => r.json()),
+        fetch(RTDB_POS_BASE + "/hash.json", { cache: "no-store" }).then(r => r.json())
       ])
         .then(([mode, points, timestamp, hash]) => {
           if (!mode) return;
+          lastKnownTs = timestamp || 0;
           const data = { mode, points: points || 0, timestamp: timestamp || 0, hash: hash || "" };
           const currentHash = `${data.mode}-${data.points}-${data.timestamp}-${data.hash}`;
           if (currentHash !== lastHash) {
-            console.log("Fallback sync updated!");
             handleStateUpdate(data);
-            forceFirebaseReconnect(); // สั่งให้ท่อ WebSocket เชื่อมต่อใหม่ทันทีในเบื้องหลัง
+            if (forceReconnect) forceFirebaseReconnect();
+          }
+        })
+        .catch(err => console.log("Lightweight sync error:", err))
+        .finally(() => { isFetchingDisplayState = false; });
+    }
+
+    // ⚡ ฟังเฉพาะฟิลด์ timestamp (13 bytes) และ mode (10 bytes) ผ่าน WebSocket เพื่อไม่ให้ qr_locks/today_scanners กวนท่อข้อมูล
+    db.ref('pos_display/timestamp').on('value', (snap) => {
+      const ts = snap.val();
+      if (ts !== null && ts !== lastKnownTs) {
+        lastKnownTs = ts;
+        fetchLightweightDisplayState(false);
+      } else if (!lastHash) {
+        fetchLightweightDisplayState(false);
+      }
+    });
+    db.ref('pos_display/mode').on('value', () => {
+      fetchLightweightDisplayState(false);
+    });
+
+    // 🌐 เช็กสำรองทุก 1 วินาที โดยดึงแค่ timestamp.json (13 bytes) ถ้าเปลี่ยนค่อยโหลด 4 ฟิลด์
+    function pollDatabaseFallback() {
+      fetch(RTDB_POS_BASE + "/timestamp.json", { cache: "no-store" })
+        .then(r => r.json())
+        .then(ts => {
+          if (ts !== null && ts !== lastKnownTs) {
+            lastKnownTs = ts;
+            fetchLightweightDisplayState(true);
           }
         })
         .catch(err => console.log("Database fallback poll error:", err));
     }
-    setInterval(pollDatabaseFallback, 2500);
+    setInterval(pollDatabaseFallback, 1000);
+    fetchLightweightDisplayState(false);
 
     function updateTopBarRedeem(data) {
       const isRedeem = data && data.mode === "redeem";
@@ -635,9 +673,9 @@
       }
     }
     document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "visible") { forceFirebaseReconnect(); }
+      if (document.visibilityState === "visible") { forceFirebaseReconnect(); fetchLightweightDisplayState(false); }
     });
-    window.addEventListener("focus", forceFirebaseReconnect);
+    window.addEventListener("focus", () => { forceFirebaseReconnect(); fetchLightweightDisplayState(false); });
 
     function renderStandby() {
       clearInterval(timerInterval);
@@ -649,9 +687,6 @@
             <img src="${PAYMENT_IMAGE_URL}" class="payment-img" alt="QR ธนาคาร">
           </div>
           <img src="images/kshop_footer.png" onerror="this.src='kshop_footer.png'" class="payment-footer-img" alt="K SHOP รับเงินง่าย ได้เงินชัวร์">
-          <button type="button" class="btn-cancel-redeem" onclick="revertToPoints()" style="margin-top: 8px; background: #EEF3E6; border-color: #B5C99A; color: #4B6043;">
-            ☕ แตะเพื่อสแกนรับแต้ม (+1 แต้ม)
-          </button>
         </div>
       `;
     }
@@ -671,7 +706,7 @@
           <div class="instant-content">
             <div class="badge-title badge-matcha">สแกนรับ +${points} แต้ม</div>
             <div class="qr-box qr-3d-points">
-              <img src="https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(liffUrl)}">
+              <img src="${buildQrSrc(liffUrl)}">
             </div>
             <div id="timer-display" class="timer-pill">รีเฟรชใหม่ใน: 05:00</div>
             <div class="timer-warning">⚠️ คิวอาร์โค้ดรับแต้มมีอายุ 5 นาที</div>
@@ -690,7 +725,7 @@
           <div class="instant-content">
             <div class="badge-title badge-redeem">🎁 ใช้สิทธิ์แลก -${points} แต้ม</div>
             <div class="qr-box qr-3d-redeem">
-              <img src="https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(liffUrl)}">
+              <img src="${buildQrSrc(liffUrl)}">
             </div>
             <div id="timer-display" class="timer-pill">รีเฟรชใหม่ใน: 05:00</div>
             <div class="timer-warning">📲 ใช้กล้องมือถือ หรือ LINE สแกนหักแต้มทันที (อายุ 5 นาที)</div>
@@ -704,7 +739,7 @@
           <div class="instant-content">
             <div class="badge-title badge-line">LINE Official 💬</div>
             <div class="qr-box qr-3d-line">
-              <img src="https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(STORE_LINE_OA_LINK)}">
+              <img src="${buildQrSrc(STORE_LINE_OA_LINK)}">
             </div>
             <div class="timer-warning" style="margin-top:10px;">สแกนเพื่อเพิ่มเพื่อนและดูเมนู</div>
           </div>

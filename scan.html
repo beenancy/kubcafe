@@ -380,28 +380,17 @@ Changelog: Global Single-Use Atomic QR Lock (Prevent Multi-User Double Scan), In
         const todayDateKey = `${thaiNowObj.getUTCFullYear()}-${String(thaiNowObj.getUTCMonth() + 1).padStart(2, '0')}-${String(thaiNowObj.getUTCDate()).padStart(2, '0')}`;
         const todayScannerUrl = `${RTDB_URL}/pos_display/today_scanners/${todayDateKey}/${profile.userId}.json`;
 
+        // ⚡ Phase 1: ล็อก QR แบบ Atomic ระดับ Server + เช็ก QR ปัจจุบันบนหน้าจอ (เบาและเร็ว ~150ms)
         let activeScreenTs = null;
         let autoResetTs = null;
-        let todayScanRec = null;
-        let memberInfoRes = null;
         let lockRes = null;
         try {
-          [activeScreenTs, autoResetTs, todayScanRec, memberInfoRes, lockRes] = await Promise.all([
+          [activeScreenTs, autoResetTs, lockRes] = await Promise.all([
             !isLinkMode
               ? fetch(`${RTDB_URL}/pos_display/timestamp.json`, { cache: "no-store" }).then(r => r.json()).catch(() => null)
               : Promise.resolve(null),
             !isLinkMode
               ? fetch(`${RTDB_URL}/pos_display/auto_reset_ts.json`, { cache: "no-store" }).then(r => r.json()).catch(() => null)
-              : Promise.resolve(null),
-            !isRedeem
-              ? fetch(todayScannerUrl, { cache: "no-store" }).then(r => r.json()).catch(() => null)
-              : Promise.resolve(null),
-            !isRedeem
-              ? fetch(`${API_URL}/api/get-member?userId=${profile.userId}&t=${Date.now()}`, {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ bypassCache: true })
-                }).then(r => r.json()).catch(() => null)
               : Promise.resolve(null),
             fetch(lockUrl, {
               method: "PUT",
@@ -412,6 +401,7 @@ Changelog: Global Single-Use Atomic QR Lock (Prevent Multi-User Double Scan), In
               body: JSON.stringify({
                 claimedBy: profile.userId,
                 name: profile.displayName || "Customer",
+                qrTs: qrTimestamp,
                 status: "claiming",
                 timestamp: Date.now()
               })
@@ -440,6 +430,15 @@ Changelog: Global Single-Use Atomic QR Lock (Prevent Multi-User Double Scan), In
               true
             );
             return;
+          } else if (existingLock.status === "completed") {
+            await showAlert(
+              'คุณได้รับแต้มนี้ไปแล้วค่ะ',
+              '&#9989; คิวอาร์โค้ดนี้ถูกบันทึกแต้มเรียบร้อยแล้วค่ะ',
+              'warning',
+              'ตกลง',
+              false
+            );
+            return;
           } else if (existingLock.status === "claiming" && (Date.now() - (existingLock.timestamp || 0) < 15000)) {
             await showAlert(
               'กำลังประมวลผล',
@@ -451,8 +450,8 @@ Changelog: Global Single-Use Atomic QR Lock (Prevent Multi-User Double Scan), In
             return;
           }
         } else if (lockRes.status === 200) {
-          // 1. ตรวจสอบว่า QR นี้ยังเป็น QR ปัจจุบันที่แสดงอยู่บนหน้าจอหน้าร้านหรือไม่ (กันการแอบถ่ายรูป QR เก่ามาสแกนทีหลัง)
-          if (!isLinkMode && activeScreenTs && qrTimestamp > 0 && Number(activeScreenTs) !== Number(qrTimestamp)) {
+          // 1. Fail-Closed: ตรวจสอบว่า QR นี้ยังเป็น QR ปัจจุบันที่แสดงอยู่บนหน้าจอหน้าร้านจริงหรือไม่ (ถ้าเช็กไม่ได้หรือเลขไม่ตรง -> บล็อกทันที!)
+          if (!isLinkMode && (!activeScreenTs || (qrTimestamp > 0 && Number(activeScreenTs) !== Number(qrTimestamp)))) {
             await fetch(lockUrl, { method: "DELETE" }).catch(() => {});
             await showAlert(
               'คิวอาร์โค้ดเปลี่ยนใหม่แล้ว',
@@ -465,7 +464,7 @@ Changelog: Global Single-Use Atomic QR Lock (Prevent Multi-User Double Scan), In
           }
 
           // 2. ป้องกันคนข้างๆ ยกมือถือสแกนตามติดๆ ทันทีที่หน้าจอเพิ่งรีเซ็ตกลับเป็น +1 แต้มอัตโนมัติ (ภายใน 5 วินาทีหลังคนแรกสแกน)
-          if (!isLinkMode && autoResetTs && qrTimestamp > 0 && Number(autoResetTs) === Number(qrTimestamp) && (Date.now() - Number(qrTimestamp) < 5000)) {
+          if (!isLinkMode && !isRedeem && autoResetTs && qrTimestamp > 0 && Number(autoResetTs) === Number(qrTimestamp) && (Date.now() - Number(autoResetTs) < 5000)) {
             await fetch(lockUrl, { method: "DELETE" }).catch(() => {});
             await showAlert(
               'กรุณารอสักครู่ค่ะ',
@@ -482,16 +481,51 @@ Changelog: Global Single-Use Atomic QR Lock (Prevent Multi-User Double Scan), In
           return;
         }
 
-        // 🚨 ตรวจสอบว่าลูกค้าสแกนรับแต้มซ้ำในวันนี้หรือไม่ (นับจากทั้ง RTDB และประวัติ Firestore วันนี้)
-        let todayEarnCount = (todayScanRec && todayScanRec.count) ? Number(todayScanRec.count) : 0;
-        if (!isRedeem && memberInfoRes && memberInfoRes.status === "success" && Array.isArray(memberInfoRes.data?.history)) {
-          const histTodayCount = memberInfoRes.data.history.filter(tx => {
-            if (tx.type !== "earn" || !tx.timestamp) return false;
-            const txThai = new Date(new Date(tx.timestamp).getTime() + 7 * 3600 * 1000);
-            const txKey = `${txThai.getUTCFullYear()}-${String(txThai.getUTCMonth() + 1).padStart(2, '0')}-${String(txThai.getUTCDate()).padStart(2, '0')}`;
-            return txKey === todayDateKey;
-          }).length;
-          todayEarnCount = Math.max(todayEarnCount, histTodayCount);
+        // ⚡ ทันทีที่คนแรกจับจอง QR รับแต้มสำเร็จ -> ดีดหน้าจอ iPad กลับเป็น +1 แต้ม (QR ใหม่) ทันทีโดยไม่ต้องรอให้บวกแต้มเสร็จหรือรอการ์ด 10 วิ!
+        let earlyResetPromise = null;
+        if (!isLinkMode && !isRedeem) {
+          const earlyResetTs = Date.now();
+          earlyResetPromise = Promise.all([
+            fetch(`${RTDB_URL}/pos_display/auto_reset_ts.json`, {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(earlyResetTs)
+            }).catch(() => {}),
+            fetch("https://kub-backend.nan23082526.workers.dev/api/pos-update", {
+              method: "POST",
+              headers: { "Content-Type": "application/json", "X-Admin-PIN": "2026" },
+              body: JSON.stringify({
+                mode: "points",
+                points: 1,
+                timestamp: earlyResetTs,
+                expectedTimestamp: qrTimestamp,
+                reason: "scan_claim",
+                pin: "2026"
+              })
+            }).then(r => r.ok).catch(() => false)
+          ]).then(([, ok]) => ok);
+        }
+
+        // ⚡ Phase 2: ตรวจสอบว่าลูกค้าสแกนรับแต้มซ้ำในวันนี้หรือไม่ (เช็ก RTDB ก่อน ถ้าไม่พบค่อยเช็กประวัติ Firestore)
+        let todayEarnCount = 0;
+        if (!isRedeem) {
+          const todayScanRec = await fetch(todayScannerUrl, { cache: "no-store" }).then(r => r.json()).catch(() => null);
+          todayEarnCount = (todayScanRec && todayScanRec.count) ? Number(todayScanRec.count) : 0;
+          if (todayEarnCount === 0 && !isLinkMode) {
+            const memberInfoRes = await fetch(`${API_URL}/api/get-member?userId=${profile.userId}&t=${Date.now()}`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ bypassCache: true })
+            }).then(r => r.json()).catch(() => null);
+            if (memberInfoRes && memberInfoRes.status === "success" && Array.isArray(memberInfoRes.data?.history)) {
+              todayEarnCount = memberInfoRes.data.history.filter(tx => {
+                if (tx.type !== "earn" || !tx.timestamp) return false;
+                const txThai = new Date(new Date(tx.timestamp).getTime() + 7 * 3600 * 1000);
+                const txKey = `${txThai.getUTCFullYear()}-${String(txThai.getUTCMonth() + 1).padStart(2, '0')}-${String(txThai.getUTCDate()).padStart(2, '0')}`;
+                return txKey === todayDateKey;
+              }).length;
+            }
+          }
         }
 
         let baristaApproved = false;
@@ -550,18 +584,13 @@ Changelog: Global Single-Use Atomic QR Lock (Prevent Multi-User Double Scan), In
             });
 
             if (decision === 'rejected') {
-              // ❌ บาริสต้ากด NO: ล็อก QR เดิม + รีเฟรช QR หน้าจอใหม่ + ดีดลูกค้าเข้าหน้าเช็กแต้ม (บัตรสมาชิก) ทันทีโดยไม่ให้แต้ม!
-              fetch(lockUrl, {
+              // ❌ บาริสต้ากด NO: ล็อก QR เดิม + ดีดลูกค้าเข้าหน้าเช็กแต้ม (บัตรสมาชิก) ทันทีโดยไม่ให้แต้ม!
+              await fetch(lockUrl, {
                 method: "PATCH",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ status: "rejected", rejectedAt: Date.now() })
               }).catch(() => {});
-              const resetTs = Date.now();
-              fetch("https://kub-backend.nan23082526.workers.dev/api/pos-update", {
-                method: "POST",
-                headers: { "Content-Type": "application/json", "X-Admin-PIN": "2026" },
-                body: JSON.stringify({ mode: "points", points: 1, timestamp: resetTs, pin: "2026" })
-              }).catch(() => {});
+              if (earlyResetPromise) { await earlyResetPromise; }
               window.location.replace("https://liff.line.me/2010206186-p1vWfgui?tab=home");
               return;
             }
@@ -594,6 +623,17 @@ Changelog: Global Single-Use Atomic QR Lock (Prevent Multi-User Double Scan), In
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ count: todayEarnCount + 1, lastScanAt: Date.now(), name: profile.displayName || "Customer" })
             }).catch(() => {});
+            // ล้างขยะ today_scanners วันที่เก่าเกิน 2 วันเพื่อไม่ให้ฐานข้อมูลโตจนหน่วง
+            fetch(`${RTDB_URL}/pos_display/today_scanners.json?shallow=true`).then(r => r.json()).then(dates => {
+              if (!dates) return;
+              const cutoffMs = Date.now() - 2 * 24 * 3600 * 1000;
+              Object.keys(dates).forEach(dk => {
+                const dkMs = Date.parse(dk + "T00:00:00Z");
+                if (dk !== todayDateKey && !isNaN(dkMs) && dkMs < cutoffMs) {
+                  fetch(`${RTDB_URL}/pos_display/today_scanners/${dk}.json`, { method: "DELETE" }).catch(() => {});
+                }
+              });
+            }).catch(() => {});
           }
           db.ref('pos_display/qr_locks').once('value').then(snap => {
             const allLocks = snap.val() || {};
@@ -605,29 +645,34 @@ Changelog: Global Single-Use Atomic QR Lock (Prevent Multi-User Double Scan), In
             });
           }).catch(() => {});
 
-          // 🔄 หลังสแกนสำเร็จ:
-          // - ถ้าเป็นสแกนหักใช้แต้ม (-10, -20, ...) ให้เด้งกลับไปหน้าพักจอที่เป็น QR ธนาคาร (mode: "idle") ทันที
-          // - ถ้าเป็นสแกนสะสมแต้มปกติ (+1, +2, ...) ให้เด้งกลับไปหน้า +1 แต้ม (mode: "points", points: 1) ทันที
+          // 🔄 ยืนยันการรีเซ็ตหน้าจอ POS Display หน้าร้านแบบ await 100%:
+          // - สแกนหักใช้แต้ม (-10, -20, ...): สลับกลับหน้าพักจอ QR ธนาคาร (idle) ทันที
+          // - สแกนสะสมแต้ม (+1, +2, ...): ถ้ารีเซ็ตตอนล็อกล้มเหลว ให้สั่งซ้ำทันที (ไม่สั่งซ้ำถ้าสำเร็จไปแล้วเพื่อกันจอกระพริบ)
           if (!isLinkMode) {
-            const resetTs = Date.now();
-            const targetMode = isRedeem ? "idle" : "points";
-            const targetPts = isRedeem ? 0 : 1;
-            if (!isRedeem) {
-              fetch(`${RTDB_URL}/pos_display/auto_reset_ts.json`, {
-                method: "PUT",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(resetTs)
-              }).catch(() => {});
-            }
-            const resetScreenAfterScan = () => {
-              fetch("https://kub-backend.nan23082526.workers.dev/api/pos-update", {
+            if (isRedeem) {
+              await fetch("https://kub-backend.nan23082526.workers.dev/api/pos-update", {
                 method: "POST",
                 headers: { "Content-Type": "application/json", "X-Admin-PIN": "2026" },
-                body: JSON.stringify({ mode: targetMode, points: targetPts, timestamp: resetTs, pin: "2026" })
-              }).catch(()=>{});
-            };
-            resetScreenAfterScan();
-            setTimeout(resetScreenAfterScan, 350);
+                body: JSON.stringify({ mode: "idle", points: 0, timestamp: Date.now(), expectedTimestamp: qrTimestamp, reason: "redeem_done", pin: "2026" })
+              }).catch(() => {});
+            } else {
+              const wasResetOk = earlyResetPromise ? await earlyResetPromise : false;
+              if (!wasResetOk) {
+                const retryTs = Date.now();
+                await Promise.all([
+                  fetch(`${RTDB_URL}/pos_display/auto_reset_ts.json`, {
+                    method: "PUT",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify(retryTs)
+                  }).catch(() => {}),
+                  fetch("https://kub-backend.nan23082526.workers.dev/api/pos-update", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json", "X-Admin-PIN": "2026" },
+                    body: JSON.stringify({ mode: "points", points: 1, timestamp: retryTs, expectedTimestamp: qrTimestamp, reason: "scan_claim", pin: "2026" })
+                  }).catch(() => {})
+                ]);
+              }
+            }
           }
 
           // 📳 ระบบเสียงและระบบสั่นตอบสนอง (Haptic Feedback)

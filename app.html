@@ -989,29 +989,24 @@
         initCustomerFirebaseRTDB();
         document.getElementById('userProfilePic').src = profile.pictureUrl || "https://via.placeholder.com/70";
 
-        // ☕ Fetch custom menu configuration (images and prices) from RTDB
+        // ☕ Fetch custom menu configuration (images and prices only — never download pos_display root)
         try {
-          const res = await fetch('https://kub-cafe-pos-default-rtdb.asia-southeast1.firebasedatabase.app/pos_display.json');
-          if (res.ok) {
-            const config = await res.json();
-            if (config) {
-              const customImages = config.custom_menu_images || {};
-              const customPrices = config.custom_menu_prices || {};
-              
-              menuData.forEach(item => {
-                // Apply custom images
-                if (customImages[item.nameEN]) {
-                  item.img = customImages[item.nameEN];
-                }
-                // Apply custom prices
-                if (customPrices[item.nameEN]) {
-                  const cp = customPrices[item.nameEN];
-                  if (cp.hot !== undefined) item.hot = cp.hot;
-                  if (cp.iced !== undefined) item.iced = cp.iced;
-                }
-              });
+          const [customImages, customPrices] = await Promise.all([
+            fetch('https://kub-cafe-pos-default-rtdb.asia-southeast1.firebasedatabase.app/pos_display/custom_menu_images.json').then(r => r.ok ? r.json() : {}).catch(() => ({})),
+            fetch('https://kub-cafe-pos-default-rtdb.asia-southeast1.firebasedatabase.app/pos_display/custom_menu_prices.json').then(r => r.ok ? r.json() : {}).catch(() => ({}))
+          ]);
+          const imgMap = customImages || {};
+          const priceMap = customPrices || {};
+          menuData.forEach(item => {
+            if (imgMap[item.nameEN]) {
+              item.img = imgMap[item.nameEN];
             }
-          }
+            if (priceMap[item.nameEN]) {
+              const cp = priceMap[item.nameEN];
+              if (cp.hot !== undefined) item.hot = cp.hot;
+              if (cp.iced !== undefined) item.iced = cp.iced;
+            }
+          });
         } catch (e) {
           console.error("Failed to load custom menu configuration:", e);
         }
@@ -1736,28 +1731,17 @@
         const todayDateKey = `${thaiNowObj.getUTCFullYear()}-${String(thaiNowObj.getUTCMonth() + 1).padStart(2, '0')}-${String(thaiNowObj.getUTCDate()).padStart(2, '0')}`;
         const todayScannerUrl = `${RTDB_URL}/pos_display/today_scanners/${todayDateKey}/${globalUserId}.json`;
 
+        // ⚡ Phase 1: ล็อก QR แบบ Atomic + เช็กหน้าจอปัจจุบัน (~150ms)
         let activeScreenTs = null;
         let autoResetTs = null;
-        let todayScanRec = null;
-        let memberInfoRes = null;
         let lockRes = null;
         try {
-          [activeScreenTs, autoResetTs, todayScanRec, memberInfoRes, lockRes] = await Promise.all([
+          [activeScreenTs, autoResetTs, lockRes] = await Promise.all([
             !isLinkMode
               ? fetch(`${RTDB_URL}/pos_display/timestamp.json`, { cache: "no-store" }).then(r => r.json()).catch(() => null)
               : Promise.resolve(null),
             !isLinkMode
               ? fetch(`${RTDB_URL}/pos_display/auto_reset_ts.json`, { cache: "no-store" }).then(r => r.json()).catch(() => null)
-              : Promise.resolve(null),
-            !isRedeem
-              ? fetch(todayScannerUrl, { cache: "no-store" }).then(r => r.json()).catch(() => null)
-              : Promise.resolve(null),
-            !isRedeem
-              ? fetch(`${API_URL}/api/get-member?userId=${globalUserId}&t=${Date.now()}`, {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ bypassCache: true })
-                }).then(r => r.json()).catch(() => null)
               : Promise.resolve(null),
             fetch(lockUrl, {
               method: "PUT",
@@ -1768,6 +1752,7 @@
               body: JSON.stringify({
                 claimedBy: globalUserId,
                 name: globalUserName || "Customer",
+                qrTs: qrTimestamp,
                 status: "claiming",
                 timestamp: Date.now()
               })
@@ -1788,17 +1773,20 @@
           if (!existingLock || existingLock.claimedBy !== globalUserId || existingLock.status === "rejected") {
             showMinimalAlert('❌', 'คิวอาร์โค้ดถูกใช้แล้ว', 'คิวอาร์โค้ดนี้มีผู้สแกนรับสิทธิ์ไปแล้วค่ะ (1 คิวอาร์โค้ด สแกนได้ 1 ท่านเท่านั้น)', 'ตกลง', true);
             return;
+          } else if (existingLock.status === "completed") {
+            showMinimalAlert('✅', 'คุณได้รับแต้มนี้ไปแล้วค่ะ', 'คิวอาร์โค้ดนี้ถูกบันทึกแต้มเรียบร้อยแล้วค่ะ', 'ตกลง', false);
+            return;
           } else if (existingLock.status === "claiming" && (Date.now() - (existingLock.timestamp || 0) < 15000)) {
             showMinimalAlert('⏳', 'กำลังประมวลผล', 'ระบบกำลังบันทึกแต้มให้คุณอยู่ค่ะ กรุณารอสักครู่นะคะ', 'ตกลง', true);
             return;
           }
         } else if (lockRes.status === 200) {
-          if (!isLinkMode && activeScreenTs && qrTimestamp > 0 && Number(activeScreenTs) !== Number(qrTimestamp)) {
+          if (!isLinkMode && (!activeScreenTs || (qrTimestamp > 0 && Number(activeScreenTs) !== Number(qrTimestamp)))) {
             await fetch(lockUrl, { method: "DELETE" }).catch(() => {});
             showMinimalAlert('❌', 'คิวอาร์โค้ดเปลี่ยนใหม่แล้ว', 'คิวอาร์โค้ดนี้ถูกเปลี่ยนหรือยกเลิกไปแล้วค่ะ กรุณาสแกนคิวอาร์โค้ดปัจจุบันบนหน้าจอค่ะ', 'ตกลง', true);
             return;
           }
-          if (!isLinkMode && autoResetTs && qrTimestamp > 0 && Number(autoResetTs) === Number(qrTimestamp) && (Date.now() - Number(qrTimestamp) < 5000)) {
+          if (!isLinkMode && !isRedeem && autoResetTs && qrTimestamp > 0 && Number(autoResetTs) === Number(qrTimestamp) && (Date.now() - Number(autoResetTs) < 5000)) {
             await fetch(lockUrl, { method: "DELETE" }).catch(() => {});
             showMinimalAlert('⏳', 'กรุณารอสักครู่ค่ะ', 'ระบบเพิ่งทำรายการของลูกค้าท่านก่อนหน้าเสร็จสิ้นค่ะ กรุณารอสักครู่แล้วสแกนใหม่อีกครั้งนะคะ', 'ตกลง', true);
             return;
@@ -1808,16 +1796,51 @@
           return;
         }
 
-        // 🚨 ตรวจสอบว่าลูกค้าสแกนรับแต้มซ้ำในวันนี้หรือไม่
-        let todayEarnCount = (todayScanRec && todayScanRec.count) ? Number(todayScanRec.count) : 0;
-        if (!isRedeem && memberInfoRes && memberInfoRes.status === "success" && Array.isArray(memberInfoRes.data?.history)) {
-          const histTodayCount = memberInfoRes.data.history.filter(tx => {
-            if (tx.type !== "earn" || !tx.timestamp) return false;
-            const txThai = new Date(new Date(tx.timestamp).getTime() + 7 * 3600 * 1000);
-            const txKey = `${txThai.getUTCFullYear()}-${String(txThai.getUTCMonth() + 1).padStart(2, '0')}-${String(txThai.getUTCDate()).padStart(2, '0')}`;
-            return txKey === todayDateKey;
-          }).length;
-          todayEarnCount = Math.max(todayEarnCount, histTodayCount);
+        // ⚡ ทันทีที่จับจอง QR รับแต้มสำเร็จ -> ดีดหน้าจอหน้าร้านกลับเป็น +1 แต้ม (QR ใหม่) ทันทีโดยไม่ต้องรอ
+        let earlyResetPromise = null;
+        if (!isLinkMode && !isRedeem) {
+          const earlyResetTs = Date.now();
+          earlyResetPromise = Promise.all([
+            fetch(`${RTDB_URL}/pos_display/auto_reset_ts.json`, {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(earlyResetTs)
+            }).catch(() => {}),
+            fetch("https://kub-backend.nan23082526.workers.dev/api/pos-update", {
+              method: "POST",
+              headers: { "Content-Type": "application/json", "X-Admin-PIN": "2026" },
+              body: JSON.stringify({
+                mode: "points",
+                points: 1,
+                timestamp: earlyResetTs,
+                expectedTimestamp: qrTimestamp,
+                reason: "scan_claim",
+                pin: "2026"
+              })
+            }).then(r => r.ok).catch(() => false)
+          ]).then(([, ok]) => ok);
+        }
+
+        // 🚨 Phase 2: ตรวจสอบว่าลูกค้าสแกนรับแต้มซ้ำในวันนี้หรือไม่
+        let todayEarnCount = 0;
+        if (!isRedeem) {
+          const todayScanRec = await fetch(todayScannerUrl, { cache: "no-store" }).then(r => r.json()).catch(() => null);
+          todayEarnCount = (todayScanRec && todayScanRec.count) ? Number(todayScanRec.count) : 0;
+          if (todayEarnCount === 0 && !isLinkMode) {
+            const memberInfoRes = await fetch(`${API_URL}/api/get-member?userId=${globalUserId}&t=${Date.now()}`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ bypassCache: true })
+            }).then(r => r.json()).catch(() => null);
+            if (memberInfoRes && memberInfoRes.status === "success" && Array.isArray(memberInfoRes.data?.history)) {
+              todayEarnCount = memberInfoRes.data.history.filter(tx => {
+                if (tx.type !== "earn" || !tx.timestamp) return false;
+                const txThai = new Date(new Date(tx.timestamp).getTime() + 7 * 3600 * 1000);
+                const txKey = `${txThai.getUTCFullYear()}-${String(txThai.getUTCMonth() + 1).padStart(2, '0')}-${String(txThai.getUTCDate()).padStart(2, '0')}`;
+                return txKey === todayDateKey;
+              }).length;
+            }
+          }
         }
 
         let baristaApproved = false;
@@ -1872,17 +1895,12 @@
             });
 
             if (decision === 'rejected') {
-              fetch(lockUrl, {
+              await fetch(lockUrl, {
                 method: "PATCH",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ status: "rejected", rejectedAt: Date.now() })
               }).catch(() => {});
-              const resetTs = Date.now();
-              fetch("https://kub-backend.nan23082526.workers.dev/api/pos-update", {
-                method: "POST",
-                headers: { "Content-Type": "application/json", "X-Admin-PIN": "2026" },
-                body: JSON.stringify({ mode: "points", points: 1, timestamp: resetTs, pin: "2026" })
-              }).catch(() => {});
+              if (earlyResetPromise) { await earlyResetPromise; }
               Swal.close();
               switchTab('home');
               await fetchMemberData();
@@ -1918,25 +1936,30 @@
           }
 
           if (!isLinkMode) {
-            const resetTs = Date.now();
-            const targetMode = isRedeem ? "idle" : "points";
-            const targetPts = isRedeem ? 0 : 1;
-            if (!isRedeem) {
-              fetch(`${RTDB_URL}/pos_display/auto_reset_ts.json`, {
-                method: "PUT",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(resetTs)
-              }).catch(() => {});
-            }
-            const resetScreenAfterScan = () => {
-              fetch("https://kub-backend.nan23082526.workers.dev/api/pos-update", {
+            if (isRedeem) {
+              await fetch("https://kub-backend.nan23082526.workers.dev/api/pos-update", {
                 method: "POST",
                 headers: { "Content-Type": "application/json", "X-Admin-PIN": "2026" },
-                body: JSON.stringify({ mode: targetMode, points: targetPts, timestamp: resetTs, pin: "2026" })
+                body: JSON.stringify({ mode: "idle", points: 0, timestamp: Date.now(), expectedTimestamp: qrTimestamp, reason: "redeem_done", pin: "2026" })
               }).catch(() => {});
-            };
-            resetScreenAfterScan();
-            setTimeout(resetScreenAfterScan, 350);
+            } else {
+              const wasResetOk = earlyResetPromise ? await earlyResetPromise : false;
+              if (!wasResetOk) {
+                const retryTs = Date.now();
+                await Promise.all([
+                  fetch(`${RTDB_URL}/pos_display/auto_reset_ts.json`, {
+                    method: "PUT",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify(retryTs)
+                  }).catch(() => {}),
+                  fetch("https://kub-backend.nan23082526.workers.dev/api/pos-update", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json", "X-Admin-PIN": "2026" },
+                    body: JSON.stringify({ mode: "points", points: 1, timestamp: retryTs, expectedTimestamp: qrTimestamp, reason: "scan_claim", pin: "2026" })
+                  }).catch(() => {})
+                ]);
+              }
+            }
           }
 
           try { if (navigator.vibrate) navigator.vibrate([100, 50, 150]); } catch(e) {}

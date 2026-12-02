@@ -10,6 +10,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-app.js"></script>
   <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-database.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrious/4.0.2/qrious.min.js"></script>
   
   <style>
     :root { 
@@ -372,35 +373,61 @@
       resetActivityTimer(); 
 
       let lastHash = "";
-      
-      db.ref('pos_display').on('value', (snapshot) => {
-        const data = snapshot.val();
-        if (!data) return;
-        handleStateUpdate(data);
-      });
+      let lastKnownTs = null;
+      let isFetchingAdminState = false;
+      const RTDB_POS_BASE = "https://kub-cafe-pos-default-rtdb.asia-southeast1.firebasedatabase.app/pos_display";
 
-      // 🌐 ระบบเช็กอัปเดตสำรองผ่าน REST API แบบ Lightweight (ดึงเฉพาะ 4 ฟิลด์หลัก ~80 bytes แทนการโหลดทั้งก้อน 212KB)
-      function pollDatabaseFallback() {
-        const base = "https://kub-cafe-pos-default-rtdb.asia-southeast1.firebasedatabase.app/pos_display";
+      function fetchLightweightAdminState(forceReconnect = false) {
+        if (isFetchingAdminState) return;
+        isFetchingAdminState = true;
         Promise.all([
-          fetch(base + "/mode.json", { cache: "no-store" }).then(r => r.json()),
-          fetch(base + "/points.json", { cache: "no-store" }).then(r => r.json()),
-          fetch(base + "/timestamp.json", { cache: "no-store" }).then(r => r.json()),
-          fetch(base + "/hash.json", { cache: "no-store" }).then(r => r.json())
+          fetch(RTDB_POS_BASE + "/mode.json", { cache: "no-store" }).then(r => r.json()),
+          fetch(RTDB_POS_BASE + "/points.json", { cache: "no-store" }).then(r => r.json()),
+          fetch(RTDB_POS_BASE + "/timestamp.json", { cache: "no-store" }).then(r => r.json()),
+          fetch(RTDB_POS_BASE + "/hash.json", { cache: "no-store" }).then(r => r.json())
         ])
           .then(([mode, points, timestamp, hash]) => {
             if (!mode) return;
+            lastKnownTs = timestamp || 0;
             const data = { mode, points: points || 0, timestamp: timestamp || 0, hash: hash || "" };
             const currentHash = `${data.mode}-${data.points}-${data.timestamp}-${data.hash}`;
             if (currentHash !== lastHash) {
-              console.log("Fallback sync updated!");
               handleStateUpdate(data);
-              forceFirebaseReconnect(); // สั่งให้ท่อ WebSocket เชื่อมต่อใหม่ทันทีในเบื้องหลัง
+              if (forceReconnect) forceFirebaseReconnect();
+            }
+          })
+          .catch(err => console.log("Admin lightweight sync error:", err))
+          .finally(() => { isFetchingAdminState = false; });
+      }
+
+      // ⚡ ฟังเฉพาะ timestamp (13 bytes) และ mode (10 bytes) ผ่าน WebSocket แทนการโหลด pos_display ทั้งก้อน 250KB
+      db.ref('pos_display/timestamp').on('value', (snap) => {
+        const ts = snap.val();
+        if (ts !== null && ts !== lastKnownTs) {
+          lastKnownTs = ts;
+          fetchLightweightAdminState(false);
+        } else if (!lastHash) {
+          fetchLightweightAdminState(false);
+        }
+      });
+      db.ref('pos_display/mode').on('value', () => {
+        fetchLightweightAdminState(false);
+      });
+
+      // 🌐 ระบบเช็กอัปเดตสำรองทุก 1 วินาที โดยเช็กแค่ timestamp.json (13 bytes)
+      function pollDatabaseFallback() {
+        fetch(RTDB_POS_BASE + "/timestamp.json", { cache: "no-store" })
+          .then(r => r.json())
+          .then(ts => {
+            if (ts !== null && ts !== lastKnownTs) {
+              lastKnownTs = ts;
+              fetchLightweightAdminState(true);
             }
           })
           .catch(err => console.log("Database fallback poll error:", err));
       }
-      setInterval(pollDatabaseFallback, 2500);
+      setInterval(pollDatabaseFallback, 1000);
+      fetchLightweightAdminState(false);
 
       function handleStateUpdate(data) {
         const currentHash = `${data.mode}-${data.points}-${data.timestamp}-${data.hash || ''}`;
@@ -428,9 +455,9 @@
         }
       }
       document.addEventListener("visibilitychange", () => {
-        if (document.visibilityState === "visible") { forceFirebaseReconnect(); }
+        if (document.visibilityState === "visible") { forceFirebaseReconnect(); fetchLightweightAdminState(false); }
       });
-      window.addEventListener("focus", forceFirebaseReconnect);
+      window.addEventListener("focus", () => { forceFirebaseReconnect(); fetchLightweightAdminState(false); });
 
       initKDSListener(db);
     }
@@ -775,6 +802,15 @@
       }
     }
 
+    function buildAdminQrSrc(qrText) {
+      try {
+        if (typeof QRious === "function") {
+          return new QRious({ value: qrText, size: 300, level: "M" }).toDataURL("image/png");
+        }
+      } catch (e) {}
+      return `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(qrText)}`;
+    }
+
     function updateAdminUI(data) {
       clearInterval(window.globalTimerInterval);
       const label = document.getElementById('sync-status-label');
@@ -795,20 +831,20 @@
       else if (data.mode === "points") {
         label.innerHTML = `☕ <b style="font-size: 18px; color: #D32F2F;">${data.points}</b> <span style="color: #D32F2F;">แต้ม</span>`; 
         label.style.color = "#D32F2F"; label.style.backgroundColor = "#FFEBEE"; label.style.borderColor = "#EF9A9A";
-        previewImg.src = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(window.currentLiffUrl)}`;
+        previewImg.src = buildAdminQrSrc(window.currentLiffUrl);
         startGlobalTimer(data.timestamp);
         hintText.innerHTML = "🔄 แตะที่รูปเพื่อรีเฟรชแต้มเดิมใหม่<br>(รีเฟรชคิวอาร์โค้ดใหม่ทุก 5 นาที)";
       } 
       else if (data.mode === "redeem") {
         label.innerHTML = `🎁 <b style="font-size: 18px; color: #C57B57;">-${data.points}</b> <span style="color: #C57B57;">แต้ม</span>`; 
         label.style.color = "#C57B57"; label.style.backgroundColor = "#FFF4EE"; label.style.borderColor = "#F2CCB7";
-        previewImg.src = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(window.currentLiffUrl)}`;
+        previewImg.src = buildAdminQrSrc(window.currentLiffUrl);
         startGlobalTimer(data.timestamp);
         hintText.innerHTML = `📲 ให้ลูกค้าสแกนเพื่อหัก <b>${data.points} แต้ม</b> ทันที<br>(รีเฟรชคิวอาร์โค้ดใหม่ทุก 5 นาที)`;
       } 
       else if (data.mode === "store_line") {
         label.innerHTML = `💬 LINE OA`; label.style.color = "#06C755"; label.style.backgroundColor = "white"; label.style.borderColor = "var(--border-color)";
-        previewImg.src = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent("https://line.me/R/ti/p/@848dmzja")}`; timerDisplay.innerText = "---";
+        previewImg.src = buildAdminQrSrc("https://line.me/R/ti/p/@848dmzja"); timerDisplay.innerText = "---";
         hintText.innerHTML = "💬 คิวอาร์โค้ดสำหรับเพิ่มเพื่อน LINE OA ของร้าน";
       } 
       else if (data.mode === "payment") {
@@ -930,13 +966,27 @@
       }
     }
 
-    function copyCurrentLink() {
+    async function copyCurrentLink() {
       if (!window.currentLiffUrl || window.syncedState.mode !== 'points') { 
         alert("หน้าจอปัจจุบันไม่ใช่โหมดแจกแต้มครับ"); return; 
       }
       
-      const specialLink = window.currentLiffUrl.replace("KUBBAR-", "KUBLINK-");
       const pts = window.syncedState.points;
+      let specialLink = window.currentLiffUrl.replace("KUBBAR-", "KUBLINK-");
+      try {
+        const activePin = localStorage.getItem("kub_admin_pin") || "2026";
+        const linkRes = await fetch(`${CLOUDFLARE_WORKER_URL}/api/create-link`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Admin-PIN": activePin },
+          body: JSON.stringify({ points: pts, pin: activePin })
+        });
+        if (linkRes.ok) {
+          const linkData = await linkRes.json();
+          if (linkData.status === "success" && linkData.code) {
+            specialLink = `https://liff.line.me/2010206186-u1XRJldq?code=${linkData.code}`;
+          }
+        }
+      } catch (e) {}
       
       const textMsg = `☕ รับไปเลย ${pts} แต้ม! 🎉\n\nขอบคุณที่อุดหนุน KUB Cafe นะคะ กดที่ลิงก์ด้านล่างเพื่อสะสมแต้มเข้าบัตรสมาชิกได้เลยค่ะ 👇\n${specialLink}\n\n*หมายเหตุ: ลิงก์นี้ใช้ได้เพียง 1 สิทธิ์เท่านั้น และมีอายุการใช้งาน 24 ชั่วโมงค่ะ ⏰`;
 
