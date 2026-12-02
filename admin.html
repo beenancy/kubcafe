@@ -414,14 +414,14 @@
         fetchLightweightAdminState(false);
       });
 
-      // 🌐 ระบบเช็กอัปเดตสำรองทุก 1 วินาที โดยเช็กแค่ timestamp.json (13 bytes)
+      // 🌐 ระบบเช็กอัปเดตสำรองทุก 1 วินาที โดยเช็กแค่ timestamp.json (13 bytes) — ไม่ตัด WebSocket เพื่อไม่ให้การ์ด KDS หลุด!
       function pollDatabaseFallback() {
         fetch(RTDB_POS_BASE + "/timestamp.json", { cache: "no-store" })
           .then(r => r.json())
           .then(ts => {
             if (ts !== null && ts !== lastKnownTs) {
               lastKnownTs = ts;
-              fetchLightweightAdminState(true);
+              fetchLightweightAdminState(false);
             }
           })
           .catch(err => console.log("Database fallback poll error:", err));
@@ -455,36 +455,101 @@
         }
       }
       document.addEventListener("visibilitychange", () => {
-        if (document.visibilityState === "visible") { forceFirebaseReconnect(); fetchLightweightAdminState(false); }
+        if (document.visibilityState === "visible") {
+          forceFirebaseReconnect();
+          fetchLightweightAdminState(false);
+          if (typeof window.pollKdsFallback === "function") window.pollKdsFallback();
+        }
       });
-      window.addEventListener("focus", () => { forceFirebaseReconnect(); fetchLightweightAdminState(false); });
+      window.addEventListener("focus", () => {
+        fetchLightweightAdminState(false);
+        if (typeof window.pollKdsFallback === "function") window.pollKdsFallback();
+      });
 
       initKDSListener(db);
     }
 
     
     window.todayKdsOrders = {};
+    window.shownKdsKeys = new Set();
     let activeKdsTab = 'pending';
 
+    function handleIncomingKdsOrder(order, dbKey, db) {
+      if (!order || !order.id || order.status === 'completed') return;
+      if (window.shownKdsKeys.has(dbKey)) return;
+      window.shownKdsKeys.add(dbKey);
+      try { showKdsToast(order, dbKey, db); } catch(e) { console.error("UI Error:", e); }
+      try {
+        const chime = document.getElementById('kds-chime');
+        chime.currentTime = 0;
+        const playPromise = chime.play();
+        if (playPromise !== undefined) { playPromise.catch(e => console.log("iOS: รอการทัชหน้าจอ")); }
+      } catch(e) { console.error("Audio Error:", e); }
+    }
+
+    function syncKdsSnapshot(val, db) {
+      window.todayKdsOrders = val || {};
+      updateKdsBadge();
+      const entries = Object.entries(window.todayKdsOrders);
+      // 1. แสดงการ์ดทุกรายการที่ยัง pending (กัน WebSocket หลุดแล้วการ์ดไม่เด้ง 100%)
+      entries.forEach(([dbKey, order]) => {
+        if (order && order.id && order.status !== 'completed') {
+          handleIncomingKdsOrder(order, dbKey, db);
+        } else if (order && order.status === 'completed') {
+          // 2. ถ้าเครื่องอื่นกดปิดการ์ดไปแล้ว ให้ลบการ์ดออกจากหน้าจอนี้ด้วย
+          const existingEl = document.querySelector(`.kds-toast[data-kds-key="${dbKey}"]`);
+          if (existingEl) existingEl.remove();
+        }
+      });
+    }
+
     function initKDSListener(db) {
+      const KDS_REST_URL = "https://kub-cafe-pos-default-rtdb.asia-southeast1.firebasedatabase.app/kds_orders.json";
+
       db.ref('kds_orders').on('value', (snapshot) => {
-        const val = snapshot.val() || {};
-        window.todayKdsOrders = val;
-        updateKdsBadge();
+        syncKdsSnapshot(snapshot.val() || {}, db);
       });
 
       db.ref('kds_orders').on('child_added', (snapshot) => {
-        const order = snapshot.val();
-        if (order && order.id && order.status !== 'completed') {
-          try { showKdsToast(order, snapshot.key, db); } catch(e) { console.error("UI Error:", e); }
-          try {
-            const chime = document.getElementById('kds-chime');
-            chime.currentTime = 0;
-            const playPromise = chime.play();
-            if (playPromise !== undefined) { playPromise.catch(e => console.log("iOS: รอการทัชหน้าจอ")); }
-          } catch(e) { console.error("Audio Error:", e); }
-        }
+        handleIncomingKdsOrder(snapshot.val(), snapshot.key, db);
       });
+
+      // ⚡ ระบบ REST Fallback Poll สำหรับการ์ด KDS ทุก 1.5 วินาที (รับประกัน 100% การ์ดเด้งแน่นอนแม้ WebSocket บน iOS/iPad หลับ!)
+      window.pollKdsFallback = function() {
+        fetch(KDS_REST_URL, { cache: "no-store" })
+          .then(r => r.json())
+          .then(val => {
+            if (val) syncKdsSnapshot(val, db);
+          })
+          .catch(() => {});
+      };
+      setInterval(window.pollKdsFallback, 1500);
+      window.pollKdsFallback();
+
+      // 🧹 ล้างขยะรายการ KDS ที่ completed และเก่าเกิน 3 วันอัตโนมัติ (ตอนเปิดแอป) เพื่อไม่ให้ kds_orders โตจนหน่วง
+      setTimeout(() => {
+        fetch(KDS_REST_URL, { cache: "no-store" })
+          .then(r => r.json())
+          .then(val => {
+            if (!val) return;
+            const cutoff = Date.now() - 3 * 24 * 3600 * 1000;
+            const patch = {};
+            let count = 0;
+            Object.entries(val).forEach(([k, v]) => {
+              if (k.startsWith('user_last_scans_') || (v && v.status === 'completed' && (v.timestamp || 0) < cutoff)) {
+                patch[k] = null;
+                count++;
+              }
+            });
+            if (count > 0) {
+              fetch(KDS_REST_URL, {
+                method: "PATCH",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(patch)
+              }).catch(() => {});
+            }
+          }).catch(() => {});
+      }, 5000);
     }
 
     function updateKdsBadge() {
@@ -624,6 +689,7 @@
       else if (isDup || isApproval) extraClass = ' kds-toast-duplicate';
       
       toast.className = 'kds-toast' + extraClass;
+      toast.setAttribute('data-kds-key', dbKey);
       
       const timeStr = new Date(order.timestamp).toLocaleTimeString('th-TH');
       
@@ -680,10 +746,12 @@
           resolved = true;
           clearInterval(aprInterval);
           if (navigator.vibrate) { try { navigator.vibrate(25); } catch(e) {} }
-          db.ref('kds_orders').child(dbKey).update({
-            decision: decisionVal,
-            status: 'completed',
-            decidedAt: Date.now()
+          const payload = { decision: decisionVal, status: 'completed', decidedAt: Date.now() };
+          db.ref('kds_orders').child(dbKey).update(payload).catch(() => {});
+          fetch(`https://kub-cafe-pos-default-rtdb.asia-southeast1.firebasedatabase.app/kds_orders/${encodeURIComponent(dbKey)}.json`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
           }).catch(() => {});
           toast.style.animation = "slideDown 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275) reverse forwards";
           setTimeout(() => toast.remove(), 300);
@@ -747,7 +815,12 @@
           dismissed = true;
           toast.style.animation = "slideDown 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275) reverse forwards";
           setTimeout(() => toast.remove(), 300);
-          db.ref('kds_orders').child(dbKey).update({ status: 'completed' });
+          db.ref('kds_orders').child(dbKey).update({ status: 'completed' }).catch(() => {});
+          fetch(`https://kub-cafe-pos-default-rtdb.asia-southeast1.firebasedatabase.app/kds_orders/${encodeURIComponent(dbKey)}.json`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ status: 'completed' })
+          }).catch(() => {});
         };
 
         toast.onclick = dismissToast;
