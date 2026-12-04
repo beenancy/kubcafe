@@ -209,12 +209,10 @@
 
   <script>
     const CLOUDFLARE_WORKER_URL = "https://kub-backend.nan23082526.workers.dev";
-
-    if(localStorage.getItem("kub_manager_unlocked") === "true") {
-      document.getElementById('pin-overlay').style.display = 'none';
-      document.getElementById('main-app').style.display = 'block';
-      initApp();
-    }
+    var customMenuImages = {};
+    var customMenuPrices = {};
+    var activeMenuCategory = 'coffee';
+    var currentRewardsData = [];
 
     function checkPin() {
       const pin = document.getElementById('pin-input').value;
@@ -265,7 +263,7 @@
           do {
             const url = `https://firestore.googleapis.com/v1/projects/kub-cafe-pos/databases/(default)/documents/users?key=${FIREBASE_API_KEY}&pageSize=300${token ? '&pageToken=' + token : ''}`;
             const res = await fetch(url).then(r => r.json());
-            if (res.documents) allDocs.push(...res.documents);
+            if (res.documents) allDocs = allDocs.concat(res.documents);
             token = res.nextPageToken || "";
           } while (token);
           return { documents: allDocs };
@@ -284,8 +282,8 @@
           txRes.forEach(item => {
             if (item.document && item.document.fields) {
               const f = item.document.fields;
-              if (f.type?.stringValue === 'earn') {
-                const uid = f.userId?.stringValue;
+              if (f.type && f.type.stringValue === 'earn') {
+                const uid = f.userId ? f.userId.stringValue : '';
                 if(uid) window.todayEarnCounts[uid] = (window.todayEarnCounts[uid] || 0) + 1;
               }
             }
@@ -297,14 +295,14 @@
         let totalPts = 0;
         window.allUsersData = uRes.documents.map(doc => {
           const fields = doc.fields || {}; const paths = doc.name.split('/');
-          const p = parseInt(fields.totalPoints?.integerValue) || 0; totalPts += p;
+          const p = parseInt(fields.totalPoints ? fields.totalPoints.integerValue : 0) || 0; totalPts += p;
           return {
             id: paths[paths.length - 1],
-            displayName: fields.displayName?.stringValue || 'Guest',
-            pictureUrl: fields.pictureUrl?.stringValue || '',
+            displayName: (fields.displayName && fields.displayName.stringValue) ? fields.displayName.stringValue : 'Guest',
+            pictureUrl: (fields.pictureUrl && fields.pictureUrl.stringValue) ? fields.pictureUrl.stringValue : '',
             totalPoints: p,
-            legacyPoints: Math.max(0, parseInt(fields.legacyPoints?.integerValue) || 0),
-            lastUpdated: fields.lastUpdated?.timestampValue || ''
+            legacyPoints: Math.max(0, parseInt(fields.legacyPoints ? fields.legacyPoints.integerValue : 0) || 0),
+            lastUpdated: (fields.lastUpdated && fields.lastUpdated.timestampValue) ? fields.lastUpdated.timestampValue : ''
           };
         }).sort((a, b) => new Date(b.lastUpdated) - new Date(a.lastUpdated));
 
@@ -318,7 +316,8 @@
           const list = [];
           Object.values(oldAccessRes).forEach(item => {
             if (item && item.displayName) {
-              list.push(`<b>${item.displayName}</b> (${item.timeStr || new Date(item.timestamp).toLocaleTimeString('th-TH')})`);
+              const safeTime = escapeHtml(item.timeStr || new Date(item.timestamp).toLocaleTimeString('th-TH'));
+              list.push(`<b>${escapeHtml(item.displayName)}</b> (${safeTime})`);
             }
           });
           usersListSpan.innerHTML = list.join(', ');
@@ -431,8 +430,8 @@
 
         let html = `<div style="max-height: 350px; overflow-y: auto;">`;
         logs.forEach(l => {
-          const type = l.type?.stringValue || 'earn'; 
-          const pts = parseInt(l.points?.integerValue || 0);
+          const type = (l.type && l.type.stringValue) ? l.type.stringValue : 'earn'; 
+          const pts = parseInt((l.points && l.points.integerValue) ? l.points.integerValue : 0);
           
           let title = "", sign = "", cssClass = "";
           if (type === 'earn') { title = '☕ สะสมแต้ม'; sign = '+'; cssClass = 'pts-plus'; }
@@ -515,10 +514,6 @@
         loadRewardsManagement();
       }
     }
-
-    let customMenuImages = {};
-    let customMenuPrices = {};
-    let activeMenuCategory = 'coffee';
 
     const menuItems = [
       { category: "coffee", nameTH: "เอสเพรสโซ่", nameEN: "Espresso", defaultImg: "https://images.unsplash.com/photo-151097252790b-af4f42d91dfa?w=200&auto=format&fit=crop&q=60", hot: 40, iced: 45 },
@@ -874,7 +869,6 @@
     }
 
     // --- REWARDS & PROMOTION MANAGEMENT LOGIC ---
-    let currentRewardsData = [];
 
     async function loadRewardsManagement() {
       const container = document.getElementById('rewards-grid-container');
@@ -1009,9 +1003,10 @@
     }
 
     function deleteSingleReward(idx) {
+      const rwName = (currentRewardsData[idx] && currentRewardsData[idx].name) ? currentRewardsData[idx].name : '';
       Swal.fire({
         title: 'ยืนยันการลบ?',
-        text: `ต้องการลบของรางวัล "${currentRewardsData[idx]?.name}" ใช่หรือไม่?`,
+        text: `ต้องการลบของรางวัล "${rwName}" ใช่หรือไม่?`,
         icon: 'warning',
         showCancelButton: true,
         confirmButtonText: 'ลบรายการ',
@@ -1022,6 +1017,12 @@
           saveAllRewardsToDB();
         }
       });
+    }
+
+    if (localStorage.getItem("kub_manager_unlocked") === "true") {
+      document.getElementById('pin-overlay').style.display = 'none';
+      document.getElementById('main-app').style.display = 'block';
+      initApp();
     }
   </script>
 </body>

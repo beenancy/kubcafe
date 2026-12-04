@@ -517,7 +517,7 @@ Changelog: Global Single-Use Atomic QR Lock (Prevent Multi-User Double Scan), In
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ bypassCache: true })
             }).then(r => r.json()).catch(() => null);
-            if (memberInfoRes && memberInfoRes.status === "success" && Array.isArray(memberInfoRes.data?.history)) {
+            if (memberInfoRes && memberInfoRes.status === "success" && memberInfoRes.data && Array.isArray(memberInfoRes.data.history)) {
               todayEarnCount = memberInfoRes.data.history.filter(tx => {
                 if (tx.type !== "earn" || !tx.timestamp) return false;
                 const txThai = new Date(new Date(tx.timestamp).getTime() + 7 * 3600 * 1000);
@@ -639,7 +639,9 @@ Changelog: Global Single-Use Atomic QR Lock (Prevent Multi-User Double Scan), In
             const allLocks = snap.val() || {};
             const now = Date.now();
             Object.keys(allLocks).forEach(k => {
-              if (k !== qrLockKey && (now - (allLocks[k]?.timestamp || 0) > 15 * 60 * 1000)) {
+              const lockItem = allLocks[k];
+              const maxAgeMs = k.indexOf('LOCK_KUBLINK-') === 0 ? (25 * 60 * 60 * 1000) : (15 * 60 * 1000);
+              if (k !== qrLockKey && (now - ((lockItem && lockItem.timestamp) || 0) > maxAgeMs)) {
                 db.ref('pos_display/qr_locks/' + k).remove().catch(() => {});
               }
             });

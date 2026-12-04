@@ -1832,7 +1832,7 @@
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ bypassCache: true })
             }).then(r => r.json()).catch(() => null);
-            if (memberInfoRes && memberInfoRes.status === "success" && Array.isArray(memberInfoRes.data?.history)) {
+            if (memberInfoRes && memberInfoRes.status === "success" && memberInfoRes.data && Array.isArray(memberInfoRes.data.history)) {
               todayEarnCount = memberInfoRes.data.history.filter(tx => {
                 if (tx.type !== "earn" || !tx.timestamp) return false;
                 const txThai = new Date(new Date(tx.timestamp).getTime() + 7 * 3600 * 1000);
@@ -2324,7 +2324,8 @@ function renderMenu(category, btnElement = null, animClass = 'fade-in-anim') {
         buttonsStyling: false
       }).then((result) => {
         if (result.isConfirmed) {
-          const note = (document.getElementById('order-note-input')?.value || '').trim();
+          const noteEl = document.getElementById('order-note-input');
+          const note = (noteEl && noteEl.value ? noteEl.value : '').trim();
           const singleUnitPrice = window.currentOrderConfig.basePrice + window.currentOrderConfig.toppingPrice;
           
           window.onlineCart.push({
@@ -2333,7 +2334,7 @@ function renderMenu(category, btnElement = null, animClass = 'fade-in-anim') {
             category: window.currentOrderConfig.category,
             type: window.currentOrderConfig.type,
             sweetness: window.currentOrderConfig.sweetness,
-            toppings: [...window.currentOrderConfig.toppings],
+            toppings: window.currentOrderConfig.toppings.slice(),
             note: note,
             price: singleUnitPrice,
             quantity: window.currentOrderConfig.qty
@@ -2495,7 +2496,8 @@ function renderMenu(category, btnElement = null, animClass = 'fade-in-anim') {
         buttonsStyling: false
       }).then((res) => {
         if (res.isConfirmed) {
-          const isDiscountUsed = document.getElementById('cart-use-reward-cb')?.checked || false;
+          const cbEl = document.getElementById('cart-use-reward-cb');
+      const isDiscountUsed = cbEl ? !!cbEl.checked : false;
           const discountAmt = isDiscountUsed ? Math.round(subtotal * 0.5) : 0;
           const finalPay = subtotal - discountAmt;
           openPaymentModal(finalPay, isDiscountUsed ? 10 : 0, isDiscountUsed ? "ใช้ 10 แต้ม ลด 50%" : "");
@@ -2879,46 +2881,6 @@ function renderMenu(category, btnElement = null, animClass = 'fade-in-anim') {
         console.error("Submit Order Error:", err);
         showMinimalAlert('❌', 'เกิดข้อผิดพลาด', err.message || 'กรุณาลองใหม่อีกครั้งค่ะ', 'ตกลง', true);
       }
-    }
-
-    function renderHistory(historyArr) {
-      try {
-        const fullContainer = document.getElementById('historyContainer');
-        const recentContainer = document.getElementById('recentHistoryContainer');
-        const t = i18n[globalLang];
-        
-        if (!historyArr || historyArr.length === 0) {
-          const emptyHtml = `<div style="padding: 20px; text-align: center; color: var(--text-light); font-size:13px;">${t.noHistory}</div>`;
-          if (fullContainer) fullContainer.innerHTML = emptyHtml;
-          if (recentContainer) recentContainer.innerHTML = emptyHtml;
-          return;
-        }
-
-        let fullHtml = "";
-        let recentHtml = "";
-
-        historyArr.forEach((item, index) => {
-          const d = new Date(item.timestamp);
-          const dateStr = d.toLocaleDateString('th-TH', { day: '2-digit', month: '2-digit', year: '2-digit' }) + ' ' + d.toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' });
-          
-          let icon = "☕"; let title = t.txtEarn; let ptsText = `+${item.points}`; let ptsColor = "#A3B18A";
-          if (item.type === "redeem") { icon = "🎁"; title = t.txtRedeem; ptsText = `-${item.points}`; ptsColor = "#C57B57"; }
-          else if (item.type === "edit") { icon = "⚙️"; title = t.txtEdit; ptsText = item.points > 0 ? `+${item.points}` : item.points; }
-
-          const itemHtml = `
-            <div class="list-item">
-              <div><div style="font-weight:600; font-size:13px; color:var(--text-main);">${icon} ${title}</div><div style="font-size:11px; color:var(--text-light); margin-top:2px;">${dateStr}</div></div>
-              <div style="color: ${ptsColor}; font-weight: 700; font-size: 16px;">${ptsText}</div>
-            </div>
-          `;
-          fullHtml += itemHtml;
-          if(index < 2) recentHtml += itemHtml;
-        });
-        
-        if (fullContainer) fullContainer.innerHTML = fullHtml;
-        if (recentContainer) recentContainer.innerHTML = recentHtml;
-
-      } catch (err) { console.error(err); }
     }
 
     // --- Swipe to change menu category logic ---

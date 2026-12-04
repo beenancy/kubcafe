@@ -303,6 +303,7 @@
 
   <script>
     const CLOUDFLARE_WORKER_URL = "https://kub-backend.nan23082526.workers.dev";
+    var activePin = localStorage.getItem("kub_admin_pin") || "";
     var absoluteIdleTimeout = null;
     var audioUnlocked = false;
     var htmlAudioUnlocked = false;
