@@ -503,29 +503,46 @@
       let lastHash = "";
       let lastKnownTs = null;
       let isFetchingAdminState = false;
+      let pendingAdminFetch = false;
       const RTDB_POS_BASE = "https://kub-cafe-pos-default-rtdb.asia-southeast1.firebasedatabase.app/pos_display";
 
-      function fetchLightweightAdminState(forceReconnect = false) {
-        if (isFetchingAdminState) return;
+      function fetchLightweightAdminState(forceReconnect) {
+        if (isFetchingAdminState) {
+          pendingAdminFetch = true;
+          return;
+        }
         isFetchingAdminState = true;
+        pendingAdminFetch = false;
+        const finishFetch = () => {
+          isFetchingAdminState = false;
+          if (pendingAdminFetch) {
+            pendingAdminFetch = false;
+            fetchLightweightAdminState(false);
+          }
+        };
         Promise.all([
           fetch(RTDB_POS_BASE + "/mode.json", { cache: "no-store" }).then(r => r.json()),
           fetch(RTDB_POS_BASE + "/points.json", { cache: "no-store" }).then(r => r.json()),
           fetch(RTDB_POS_BASE + "/timestamp.json", { cache: "no-store" }).then(r => r.json()),
           fetch(RTDB_POS_BASE + "/hash.json", { cache: "no-store" }).then(r => r.json())
         ])
-          .then(([mode, points, timestamp, hash]) => {
-            if (!mode) return;
-            lastKnownTs = timestamp || 0;
-            const data = { mode, points: points || 0, timestamp: timestamp || 0, hash: hash || "" };
-            const currentHash = `${data.mode}-${data.points}-${data.timestamp}-${data.hash}`;
-            if (currentHash !== lastHash) {
-              handleStateUpdate(data);
-              if (forceReconnect) forceFirebaseReconnect();
+          .then((results) => {
+            const mode = results[0], points = results[1], timestamp = results[2], hash = results[3];
+            if (mode) {
+              lastKnownTs = timestamp || 0;
+              const data = { mode: mode, points: points || 0, timestamp: timestamp || 0, hash: hash || "" };
+              const currentHash = `${data.mode}-${data.points}-${data.timestamp}-${data.hash}`;
+              if (currentHash !== lastHash) {
+                handleStateUpdate(data);
+                if (forceReconnect) forceFirebaseReconnect();
+              }
             }
+            finishFetch();
           })
-          .catch(err => console.log("Admin lightweight sync error:", err))
-          .finally(() => { isFetchingAdminState = false; });
+          .catch((err) => {
+            console.log("Admin lightweight sync error:", err);
+            finishFetch();
+          });
       }
 
       // ⚡ ฟังเฉพาะ timestamp (13 bytes) และ mode (10 bytes) ผ่าน WebSocket แทนการโหลด pos_display ทั้งก้อน 250KB
@@ -547,7 +564,7 @@
         fetch(RTDB_POS_BASE + "/timestamp.json", { cache: "no-store" })
           .then(r => r.json())
           .then(ts => {
-            if (ts !== null && ts !== lastKnownTs) {
+            if (ts !== null && (ts !== lastKnownTs || !lastHash)) {
               lastKnownTs = ts;
               fetchLightweightAdminState(false);
             }
@@ -599,13 +616,13 @@
 
     
     window.todayKdsOrders = {};
-    window.shownKdsKeys = new Set();
+    window.shownKdsKeys = {};
     let activeKdsTab = 'pending';
 
     function handleIncomingKdsOrder(order, dbKey, db) {
       if (!order || !order.id || order.status === 'completed') return;
-      if (window.shownKdsKeys.has(dbKey)) return;
-      window.shownKdsKeys.add(dbKey);
+      if (window.shownKdsKeys[dbKey]) return;
+      window.shownKdsKeys[dbKey] = true;
       try { showKdsToast(order, dbKey, db); } catch(e) { console.error("UI Error:", e); }
       playKdsSound(order.type === 'scan_approval' || order.type === 'duplicate');
     }
@@ -613,9 +630,11 @@
     function syncKdsSnapshot(val, db) {
       window.todayKdsOrders = val || {};
       updateKdsBadge();
-      const entries = Object.entries(window.todayKdsOrders);
+      const keys = Object.keys(window.todayKdsOrders);
       // 1. แสดงการ์ดทุกรายการที่ยัง pending (กัน WebSocket หลุดแล้วการ์ดไม่เด้ง 100%)
-      entries.forEach(([dbKey, order]) => {
+      for (let i = 0; i < keys.length; i++) {
+        const dbKey = keys[i];
+        const order = window.todayKdsOrders[dbKey];
         if (order && order.id && order.status !== 'completed') {
           handleIncomingKdsOrder(order, dbKey, db);
         } else if (order && order.status === 'completed') {
@@ -623,7 +642,7 @@
           const existingEl = document.querySelector(`.kds-toast[data-kds-key="${dbKey}"]`);
           if (existingEl) existingEl.remove();
         }
-      });
+      }
     }
 
     function initKDSListener(db) {
@@ -658,8 +677,9 @@
             const cutoff = Date.now() - 3 * 24 * 3600 * 1000;
             const patch = {};
             let count = 0;
-            Object.entries(val).forEach(([k, v]) => {
-              if (k.startsWith('user_last_scans_') || (v && v.status === 'completed' && (v.timestamp || 0) < cutoff)) {
+            Object.keys(val).forEach((k) => {
+              const v = val[k];
+              if (k.indexOf('user_last_scans_') === 0 || (v && v.status === 'completed' && (v.timestamp || 0) < cutoff)) {
                 patch[k] = null;
                 count++;
               }
@@ -694,8 +714,8 @@
       startOfToday.setHours(0, 0, 0, 0);
       const startOfTodayMs = startOfToday.getTime();
 
-      const orders = Object.entries(window.todayKdsOrders)
-        .map(([dbKey, ord]) => ({ dbKey, ...ord }))
+      const orders = Object.keys(window.todayKdsOrders || {})
+        .map((dbKey) => Object.assign({ dbKey: dbKey }, window.todayKdsOrders[dbKey] || {}))
         .filter(o => o.type === 'online_order' && (o.timestamp || 0) >= startOfTodayMs)
         .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
 
@@ -1000,11 +1020,12 @@
 
     function buildAdminQrSrc(qrText) {
       try {
-        if (typeof QRious === "function") {
-          return new QRious({ value: qrText, size: 300, level: "M" }).toDataURL("image/png");
+        if (typeof QRious === "function" && qrText) {
+          const dataUrl = new QRious({ value: qrText, size: 300, level: "M" }).toDataURL("image/png");
+          if (dataUrl && dataUrl.indexOf("data:image") === 0) return dataUrl;
         }
       } catch (e) {}
-      return `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(qrText)}`;
+      return `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(qrText || '')}`;
     }
 
     function updateAdminUI(data) {
@@ -1081,8 +1102,8 @@
       const originalBorder = label.style.borderColor;
 
       // 🚀 Optimistic Update: แสดงค่าใหม่บนแผงบาริสต้าทันทีโดยไม่รอการตอบกลับจากเซิร์ฟเวอร์
-      const prevSyncedState = { ...(window.syncedState || {}) };
-      window.syncedState = { ...(window.syncedState || {}), mode, points };
+      const prevSyncedState = Object.assign({}, window.syncedState || {});
+      window.syncedState = Object.assign({}, window.syncedState || {}, { mode: mode, points: points });
       if (mode === "idle") {
         label.innerHTML = "🏦 พักจอ (QR ธนาคาร)"; 
         label.style.color = "#1565C0"; 

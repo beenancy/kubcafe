@@ -568,40 +568,58 @@
     let lastHash = "";
     let lastKnownTs = null;
     let isFetchingDisplayState = false;
+    let pendingDisplayFetch = false;
     const RTDB_POS_BASE = "https://kub-cafe-pos-default-rtdb.asia-southeast1.firebasedatabase.app/pos_display";
 
     // ⚡ สร้างรูป QR Code ในเครื่อง iPad ทันที (< 5ms) ไม่ต้องรอเว็บนอก api.qrserver.com
     function buildQrSrc(qrText) {
       try {
-        if (typeof QRious === "function") {
-          return new QRious({ value: qrText, size: 340, level: "M" }).toDataURL("image/png");
+        if (typeof QRious === "function" && qrText) {
+          const dataUrl = new QRious({ value: qrText, size: 340, level: "M" }).toDataURL("image/png");
+          if (dataUrl && dataUrl.indexOf("data:image") === 0) return dataUrl;
         }
       } catch (e) {}
       return `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(qrText)}`;
     }
 
     // 🌐 ดึงเฉพาะ 4 ฟิลด์สถานะหน้าจอ (~80 bytes แทนการโหลดทั้งก้อน 250KB ที่มีรูปเมนู/ล็อก/ประวัติสแกน)
-    function fetchLightweightDisplayState(forceReconnect = false) {
-      if (isFetchingDisplayState) return;
+    function fetchLightweightDisplayState(forceReconnect) {
+      if (isFetchingDisplayState) {
+        pendingDisplayFetch = true;
+        return;
+      }
       isFetchingDisplayState = true;
+      pendingDisplayFetch = false;
+      const finishFetch = () => {
+        isFetchingDisplayState = false;
+        if (pendingDisplayFetch) {
+          pendingDisplayFetch = false;
+          fetchLightweightDisplayState(false);
+        }
+      };
       Promise.all([
         fetch(RTDB_POS_BASE + "/mode.json", { cache: "no-store" }).then(r => r.json()),
         fetch(RTDB_POS_BASE + "/points.json", { cache: "no-store" }).then(r => r.json()),
         fetch(RTDB_POS_BASE + "/timestamp.json", { cache: "no-store" }).then(r => r.json()),
         fetch(RTDB_POS_BASE + "/hash.json", { cache: "no-store" }).then(r => r.json())
       ])
-        .then(([mode, points, timestamp, hash]) => {
-          if (!mode) return;
-          lastKnownTs = timestamp || 0;
-          const data = { mode, points: points || 0, timestamp: timestamp || 0, hash: hash || "" };
-          const currentHash = `${data.mode}-${data.points}-${data.timestamp}-${data.hash}`;
-          if (currentHash !== lastHash) {
-            handleStateUpdate(data);
-            if (forceReconnect) forceFirebaseReconnect();
+        .then((results) => {
+          const mode = results[0], points = results[1], timestamp = results[2], hash = results[3];
+          if (mode) {
+            lastKnownTs = timestamp || 0;
+            const data = { mode: mode, points: points || 0, timestamp: timestamp || 0, hash: hash || "" };
+            const currentHash = `${data.mode}-${data.points}-${data.timestamp}-${data.hash}`;
+            if (currentHash !== lastHash) {
+              handleStateUpdate(data);
+              if (forceReconnect) forceFirebaseReconnect();
+            }
           }
+          finishFetch();
         })
-        .catch(err => console.log("Lightweight sync error:", err))
-        .finally(() => { isFetchingDisplayState = false; });
+        .catch((err) => {
+          console.log("Lightweight sync error:", err);
+          finishFetch();
+        });
     }
 
     // ⚡ ฟังเฉพาะฟิลด์ timestamp (13 bytes) และ mode (10 bytes) ผ่าน WebSocket เพื่อไม่ให้ qr_locks/today_scanners กวนท่อข้อมูล
@@ -623,9 +641,9 @@
       fetch(RTDB_POS_BASE + "/timestamp.json", { cache: "no-store" })
         .then(r => r.json())
         .then(ts => {
-          if (ts !== null && ts !== lastKnownTs) {
+          if (ts !== null && (ts !== lastKnownTs || !lastHash)) {
             lastKnownTs = ts;
-            fetchLightweightDisplayState(true);
+            fetchLightweightDisplayState(false);
           }
         })
         .catch(err => console.log("Database fallback poll error:", err));
