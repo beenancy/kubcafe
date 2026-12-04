@@ -249,12 +249,17 @@
   </div>
 
   <div id="main-app">
-        <div class="top-nav" style="display: flex; justify-content: space-between; align-items: center;">
+        <div class="top-nav" style="display: flex; justify-content: space-between; align-items: center; gap: 6px;">
       <a href="portal.html" class="btn-home">🏠 หน้าหลัก</a>
-      <button type="button" onclick="openTodayOrdersDrawer()" style="background: #5E6D49; color: white; border: none; padding: 6px 14px; border-radius: 12px; font-size: 12px; font-weight: 800; cursor: pointer; display: flex; align-items: center; gap: 6px; box-shadow: 0 2px 6px rgba(94, 109, 73, 0.3);">
-        <span>📋 รายการออเดอร์วันนี้</span>
-        <span id="kds-pending-badge" style="background: #E65100; color: white; border-radius: 10px; padding: 1px 7px; font-size: 11px; font-weight: 800; display: none;">0</span>
-      </button>
+      <div style="display: flex; align-items: center; gap: 6px;">
+        <button type="button" id="btn-sound-status" onclick="testAndUnlockSound()" style="background: #FFF3E0; color: #E65100; border: 1.5px solid #FFCC80; padding: 6px 10px; border-radius: 12px; font-size: 11.5px; font-weight: 800; cursor: pointer; display: flex; align-items: center; gap: 4px; touch-action: manipulation;">
+          🔇 แตะเปิดเสียง
+        </button>
+        <button type="button" onclick="openTodayOrdersDrawer()" style="background: #5E6D49; color: white; border: none; padding: 6px 12px; border-radius: 12px; font-size: 12px; font-weight: 800; cursor: pointer; display: flex; align-items: center; gap: 6px; box-shadow: 0 2px 6px rgba(94, 109, 73, 0.3);">
+          <span>📋 ออเดอร์วันนี้</span>
+          <span id="kds-pending-badge" style="background: #E65100; color: white; border-radius: 10px; padding: 1px 7px; font-size: 11px; font-weight: 800; display: none;">0</span>
+        </button>
+      </div>
     </div>
     <div class="preview-section">
       <div class="qr-preview-box" onclick="refreshCurrentPoint()">
@@ -335,16 +340,137 @@
     }
 
     let audioUnlocked = false;
-    function unlockAudioContext() {
-      if(audioUnlocked) return;
-      const chime = document.getElementById('kds-chime');
-      chime.volume = 0; 
-      const playPromise = chime.play();
-      if (playPromise !== undefined) {
-        playPromise.then(() => {
-          chime.pause(); chime.currentTime = 0; chime.volume = 1; audioUnlocked = true;
-        }).catch(err => console.log("iOS Auto-play blocked unlock."));
+    let htmlAudioUnlocked = false;
+    let kdsAudioCtx = null;
+
+    function updateSoundBadge() {
+      const btn = document.getElementById('btn-sound-status');
+      if (!btn) return;
+      const ctxReady = kdsAudioCtx && kdsAudioCtx.state === 'running';
+      if (audioUnlocked || htmlAudioUnlocked || ctxReady) {
+        btn.innerHTML = '🔊 เสียงเปิด';
+        btn.style.background = '#EAF0E4';
+        btn.style.color = '#2E7D32';
+        btn.style.borderColor = '#A5D6A7';
+      } else {
+        btn.innerHTML = '🔇 แตะเปิดเสียง';
+        btn.style.background = '#FFF3E0';
+        btn.style.color = '#E65100';
+        btn.style.borderColor = '#FFCC80';
       }
+    }
+
+    function playSynthChime(isUrgent = false) {
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return false;
+        if (!kdsAudioCtx) kdsAudioCtx = new AudioCtx();
+        if (kdsAudioCtx.state === 'suspended') {
+          kdsAudioCtx.resume().catch(() => {});
+        }
+        const now = kdsAudioCtx.currentTime;
+        const notes = isUrgent ? [880, 1174.66, 880, 1174.66] : [880, 1318.51];
+        const step = isUrgent ? 0.14 : 0.16;
+        notes.forEach((freq, idx) => {
+          const osc = kdsAudioCtx.createOscillator();
+          const gain = kdsAudioCtx.createGain();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(freq, now + idx * step);
+          gain.gain.setValueAtTime(0.001, now + idx * step);
+          gain.gain.exponentialRampToValueAtTime(0.45, now + idx * step + 0.02);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + idx * step + 0.35);
+          osc.connect(gain);
+          gain.connect(kdsAudioCtx.destination);
+          osc.start(now + idx * step);
+          osc.stop(now + idx * step + 0.38);
+        });
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
+
+    function unlockAudioContext() {
+      // 1. ปลดล็อก Web Audio API (ทำงานได้เสถียรที่สุดบน iOS/iPad Safari แม้เล่นจาก setInterval/fetch)
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (AudioCtx) {
+          if (!kdsAudioCtx) kdsAudioCtx = new AudioCtx();
+          if (kdsAudioCtx.state === 'suspended') {
+            kdsAudioCtx.resume().then(() => {
+              audioUnlocked = true;
+              updateSoundBadge();
+            }).catch(() => {});
+          } else if (kdsAudioCtx.state === 'running') {
+            audioUnlocked = true;
+            updateSoundBadge();
+          }
+          // เล่นเสียงเงียบสั้น 1 sample เพื่อปลดล็อกลำโพง iOS
+          const buf = kdsAudioCtx.createBuffer(1, 1, 22050);
+          const src = kdsAudioCtx.createBufferSource();
+          src.buffer = buf;
+          src.connect(kdsAudioCtx.destination);
+          src.start(0);
+        }
+      } catch (e) {}
+
+      // 2. ปลดล็อก <audio id="kds-chime"> โดยใช้ muted แทน volume=0 (กันบั๊ก volume ค้างที่ 0 ตลอดกาล!)
+      if (!htmlAudioUnlocked) {
+        try {
+          const chime = document.getElementById('kds-chime');
+          if (chime) {
+            chime.muted = true;
+            chime.volume = 1;
+            const playPromise = chime.play();
+            if (playPromise !== undefined) {
+              playPromise.then(() => {
+                chime.pause();
+                chime.currentTime = 0;
+                chime.muted = false;
+                chime.volume = 1;
+                htmlAudioUnlocked = true;
+                audioUnlocked = true;
+                updateSoundBadge();
+              }).catch(() => {
+                chime.muted = false;
+                chime.volume = 1;
+              });
+            }
+          }
+        } catch (e) {}
+      }
+    }
+
+    function playKdsSound(isUrgent = false) {
+      let playedHtml = false;
+      try {
+        const chime = document.getElementById('kds-chime');
+        if (chime) {
+          chime.muted = false;
+          chime.volume = 1;
+          chime.currentTime = 0;
+          const playPromise = chime.play();
+          if (playPromise !== undefined) {
+            playPromise.then(() => {
+              playedHtml = true;
+              if (isUrgent) {
+                setTimeout(() => playSynthChime(true), 250);
+              }
+            }).catch(() => {
+              // ถ้า iOS บล็อก <audio> ให้สลับไปใช้เสียงกระดิ่ง Web Audio ทันที!
+              playSynthChime(isUrgent);
+            });
+            return;
+          }
+        }
+      } catch (e) {}
+      if (!playedHtml) playSynthChime(isUrgent);
+    }
+
+    function testAndUnlockSound() {
+      unlockAudioContext();
+      playKdsSound(false);
+      setTimeout(updateSoundBadge, 200);
     }
 
     function initApp() {
@@ -364,8 +490,10 @@
       window.globalTimerInterval = null;
       window.inputDebounce = null;
 
-      document.body.addEventListener('click', unlockAudioContext, { once: true });
-      document.body.addEventListener('touchstart', unlockAudioContext, { once: true });
+      // ปลดล็อกเสียงทุกครั้งที่มีการแตะหน้าจอ (ไม่ใช้ { once: true } เพื่อกันเสียงดับหลังจอสลีปบน iOS)
+      document.addEventListener('click', unlockAudioContext, { passive: true });
+      document.addEventListener('touchend', unlockAudioContext, { passive: true });
+      updateSoundBadge();
 
       document.addEventListener('touchstart', resetActivityTimer);
       document.addEventListener('click', resetActivityTimer);
@@ -479,12 +607,7 @@
       if (window.shownKdsKeys.has(dbKey)) return;
       window.shownKdsKeys.add(dbKey);
       try { showKdsToast(order, dbKey, db); } catch(e) { console.error("UI Error:", e); }
-      try {
-        const chime = document.getElementById('kds-chime');
-        chime.currentTime = 0;
-        const playPromise = chime.play();
-        if (playPromise !== undefined) { playPromise.catch(e => console.log("iOS: รอการทัชหน้าจอ")); }
-      } catch(e) { console.error("Audio Error:", e); }
+      playKdsSound(order.type === 'scan_approval' || order.type === 'duplicate');
     }
 
     function syncKdsSnapshot(val, db) {
