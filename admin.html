@@ -303,13 +303,11 @@
 
   <script>
     const CLOUDFLARE_WORKER_URL = "https://kub-backend.nan23082526.workers.dev";
-    let absoluteIdleTimeout = null;
-
-    if(localStorage.getItem("kub_admin_unlocked") === "true") {
-      document.getElementById('pin-overlay').style.display = 'none';
-      document.getElementById('main-app').style.display = 'flex';
-      initApp();
-    }
+    var absoluteIdleTimeout = null;
+    var audioUnlocked = false;
+    var htmlAudioUnlocked = false;
+    var kdsAudioCtx = null;
+    var activeKdsTab = 'pending';
 
     function checkPin() {
       const pin = document.getElementById('pin-input').value;
@@ -338,10 +336,6 @@
       clearTimeout(absoluteIdleTimeout);
       absoluteIdleTimeout = setTimeout(() => { fireAction('idle', 0); }, 1200000); 
     }
-
-    let audioUnlocked = false;
-    let htmlAudioUnlocked = false;
-    let kdsAudioCtx = null;
 
     function updateSoundBadge() {
       const btn = document.getElementById('btn-sound-status');
@@ -617,7 +611,6 @@
     
     window.todayKdsOrders = {};
     window.shownKdsKeys = {};
-    let activeKdsTab = 'pending';
 
     function handleIncomingKdsOrder(order, dbKey, db) {
       if (!order || !order.id || order.status === 'completed') return;
@@ -1312,6 +1305,13 @@
         .catch(err => {
           alert("❌ สร้างลิงก์ไม่สำเร็จ: " + err.message + "\nกรุณาลองกดใหม่อีกครั้งครับ");
         });
+    }
+
+    // 🚀 เริ่มต้นระบบหลังประกาศตัวแปรและฟังก์ชันครบทุกตัวแล้ว (ป้องกัน TDZ ReferenceError 100%)
+    if (localStorage.getItem("kub_admin_unlocked") === "true") {
+      document.getElementById('pin-overlay').style.display = 'none';
+      document.getElementById('main-app').style.display = 'flex';
+      initApp();
     }
   </script>
 </body>
