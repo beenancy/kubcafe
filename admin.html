@@ -958,6 +958,8 @@
       const originalBorder = label.style.borderColor;
 
       // 🚀 Optimistic Update: แสดงค่าใหม่บนแผงบาริสต้าทันทีโดยไม่รอการตอบกลับจากเซิร์ฟเวอร์
+      const prevSyncedState = { ...(window.syncedState || {}) };
+      window.syncedState = { ...(window.syncedState || {}), mode, points };
       if (mode === "idle") {
         label.innerHTML = "🏦 พักจอ (QR ธนาคาร)"; 
         label.style.color = "#1565C0"; 
@@ -1009,6 +1011,7 @@
         } else if (res.status !== 200) {
           res.text().then(msg => {
             alert("❌ ส่งแต้มไม่สำเร็จ: " + (msg || "รหัส PIN ไม่ถูกต้อง"));
+            window.syncedState = prevSyncedState;
             label.innerHTML = originalHTML;
             label.style.color = originalColor;
             label.style.backgroundColor = originalBG;
@@ -1017,6 +1020,7 @@
         }
       }).catch(err => {
         alert("❌ ส่งแต้มไม่สำเร็จ: เชื่อมต่ออินเทอร์เน็ตล้มเหลว หรือถูกตัวบล็อกโฆษณา (Adblocker) ปิดกั้น");
+        window.syncedState = prevSyncedState;
         label.innerHTML = originalHTML;
         label.style.color = originalColor;
         label.style.backgroundColor = originalBG;
@@ -1039,47 +1043,131 @@
       }
     }
 
-    async function copyCurrentLink() {
-      if (!window.currentLiffUrl || window.syncedState.mode !== 'points') { 
-        alert("หน้าจอปัจจุบันไม่ใช่โหมดแจกแต้มครับ"); return; 
-      }
-      
-      const pts = window.syncedState.points;
-      let specialLink = window.currentLiffUrl.replace("KUBBAR-", "KUBLINK-");
-      try {
-        const activePin = localStorage.getItem("kub_admin_pin") || "2026";
-        const linkRes = await fetch(`${CLOUDFLARE_WORKER_URL}/api/create-link`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "X-Admin-PIN": activePin },
-          body: JSON.stringify({ points: pts, pin: activePin })
-        });
-        if (linkRes.ok) {
-          const linkData = await linkRes.json();
-          if (linkData.status === "success" && linkData.code) {
-            specialLink = `https://liff.line.me/2010206186-u1XRJldq?code=${linkData.code}`;
+    async function requestSignedLinkText(pts) {
+      const activePin = localStorage.getItem("kub_admin_pin") || "2026";
+      let lastErr = "";
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const linkRes = await fetch(`${CLOUDFLARE_WORKER_URL}/api/create-link`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Admin-PIN": activePin },
+            body: JSON.stringify({ points: pts, pin: activePin })
+          });
+          if (linkRes.status === 401) {
+            throw new Error("PIN ไม่ถูกต้อง กรุณาล็อกจอแล้วเข้าสู่ระบบใหม่ครับ");
           }
+          if (!linkRes.ok) {
+            lastErr = "HTTP " + linkRes.status;
+            continue;
+          }
+          const linkData = await linkRes.json();
+          if (linkData.status === "success" && linkData.code && linkData.code.startsWith("KUBLINK-")) {
+            const specialLink = `https://liff.line.me/2010206186-u1XRJldq?code=${linkData.code}`;
+            return `☕ รับไปเลย ${pts} แต้ม! 🎉\n\nขอบคุณที่อุดหนุน KUB Cafe นะคะ กดที่ลิงก์ด้านล่างเพื่อสะสมแต้มเข้าบัตรสมาชิกได้เลยค่ะ 👇\n${specialLink}\n\n*หมายเหตุ: ลิงก์นี้ใช้ได้เพียง 1 สิทธิ์เท่านั้น และมีอายุการใช้งาน 24 ชั่วโมงค่ะ ⏰`;
+          }
+          lastErr = linkData.message || "รูปแบบลิงก์ไม่ถูกต้อง";
+        } catch (e) {
+          if (e.message && e.message.includes("PIN")) throw e;
+          lastErr = e.message || "Network error";
         }
-      } catch (e) {}
-      
-      const textMsg = `☕ รับไปเลย ${pts} แต้ม! 🎉\n\nขอบคุณที่อุดหนุน KUB Cafe นะคะ กดที่ลิงก์ด้านล่างเพื่อสะสมแต้มเข้าบัตรสมาชิกได้เลยค่ะ 👇\n${specialLink}\n\n*หมายเหตุ: ลิงก์นี้ใช้ได้เพียง 1 สิทธิ์เท่านั้น และมีอายุการใช้งาน 24 ชั่วโมงค่ะ ⏰`;
+      }
+      throw new Error(lastErr || "เชื่อมต่อเซิร์ฟเวอร์สร้างลิงก์ไม่สำเร็จ");
+    }
 
-      if (navigator.clipboard) {
-        navigator.clipboard.writeText(textMsg).then(() => {
-          alert("คัดลอกข้อความพร้อมลิงก์สำเร็จ! 🎉 นำไปวางส่งให้ลูกค้าได้เลยครับ");
-        }).catch(() => fallbackCopy(textMsg));
-      } else {
-        fallbackCopy(textMsg);
+    function trySyncCopy(text) {
+      try {
+        const tmpInput = document.createElement("textarea");
+        tmpInput.value = text;
+        tmpInput.setAttribute("readonly", "");
+        tmpInput.style.position = "fixed";
+        tmpInput.style.top = "0";
+        tmpInput.style.left = "-9999px";
+        document.body.appendChild(tmpInput);
+        tmpInput.focus();
+        tmpInput.select();
+        tmpInput.setSelectionRange(0, text.length);
+        const ok = document.execCommand("copy");
+        document.body.removeChild(tmpInput);
+        return !!ok;
+      } catch (e) {
+        return false;
       }
     }
-    
-    function fallbackCopy(text) {
-      const tmpInput = document.createElement("textarea");
-      tmpInput.value = text;
-      document.body.appendChild(tmpInput);
-      tmpInput.select();
-      document.execCommand("copy");
-      document.body.removeChild(tmpInput);
-      alert("คัดลอกข้อความพร้อมลิงก์สำเร็จ! 🎉 นำไปวางส่งให้ลูกค้าได้เลยครับ");
+
+    function showManualCopyModal(textMsg, pts) {
+      Swal.fire({
+        title: `📋 ลิงก์รับ +${pts} แต้ม พร้อมแล้ว`,
+        html: `
+          <div style="text-align:left; font-size:12px; color:#6B705C; margin-bottom:8px;">แตะปุ่มด้านล่างเพื่อคัดลอกส่งให้ลูกค้าได้เลยครับ</div>
+          <textarea id="manual-link-box" readonly style="width:100%; height:110px; border:1.5px solid #E8E2D9; border-radius:10px; padding:8px; font-size:11.5px; color:#4A3F35; background:#FDFCF0; box-sizing:border-box; resize:none;">${textMsg.replace(/</g, "&lt;")}</textarea>
+        `,
+        confirmButtonText: '📋 แตะเพื่อคัดลอกข้อความ',
+        showCancelButton: true,
+        cancelButtonText: 'ปิด',
+        customClass: { popup: 'custom-swal-popup', confirmButton: 'swal-btn-confirm' },
+        buttonsStyling: false,
+        preConfirm: () => {
+          const ok = trySyncCopy(textMsg);
+          if (!ok && navigator.clipboard && navigator.clipboard.writeText) {
+            return navigator.clipboard.writeText(textMsg).then(() => true).catch(() => false);
+          }
+          return ok;
+        }
+      }).then((res) => {
+        if (res.isConfirmed && res.value) {
+          Swal.fire({
+            icon: 'success',
+            title: 'คัดลอกสำเร็จ! 🎉',
+            text: 'นำไปวางส่งให้ลูกค้าในแชทได้เลยครับ',
+            timer: 1800,
+            showConfirmButton: false,
+            customClass: { popup: 'custom-swal-popup' }
+          });
+        }
+      });
+    }
+
+    function copyCurrentLink() {
+      if (!window.syncedState || window.syncedState.mode !== 'points' || !(parseInt(window.syncedState.points) > 0)) { 
+        alert("หน้าจอปัจจุบันไม่ใช่โหมดแจกแต้มครับ (กรุณากดจำนวนแต้มก่อน)"); return; 
+      }
+      
+      const pts = parseInt(window.syncedState.points);
+      const textPromise = requestSignedLinkText(pts);
+
+      // ✅ วิธีที่ดีที่สุดสำหรับ iOS Safari / Chrome: ส่ง Promise เข้า ClipboardItem ทันทีในจังหวะแตะปุ่ม (ไม่หลุด User Gesture!)
+      if (navigator.clipboard && typeof ClipboardItem !== "undefined" && navigator.clipboard.write) {
+        const blobPromise = textPromise.then(txt => new Blob([txt], { type: "text/plain" }));
+        navigator.clipboard.write([new ClipboardItem({ "text/plain": blobPromise })])
+          .then(() => {
+            alert(`คัดลอกลิงก์ +${pts} แต้มสำเร็จ! 🎉 นำไปวางส่งให้ลูกค้าได้เลยครับ`);
+          })
+          .catch(() => {
+            // ถ้า Safari รุ่นเก่าหรือไม่ได้อนุญาต ClipboardItem -> รอข้อความจริงแล้วแสดงหน้าต่างกดคัดลอก 1 แตะ (ไม่หลอกว่าคัดลอกสำเร็จ!)
+            textPromise
+              .then(txt => showManualCopyModal(txt, pts))
+              .catch(err => alert("❌ สร้างลิงก์ไม่สำเร็จ: " + err.message));
+          });
+        return;
+      }
+
+      // เบราว์เซอร์ที่ไม่มี ClipboardItem
+      textPromise
+        .then(async (textMsg) => {
+          let copied = false;
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            try { await navigator.clipboard.writeText(textMsg); copied = true; } catch (e) {}
+          }
+          if (!copied) copied = trySyncCopy(textMsg);
+          if (copied) {
+            alert(`คัดลอกลิงก์ +${pts} แต้มสำเร็จ! 🎉 นำไปวางส่งให้ลูกค้าได้เลยครับ`);
+          } else {
+            showManualCopyModal(textMsg, pts);
+          }
+        })
+        .catch(err => {
+          alert("❌ สร้างลิงก์ไม่สำเร็จ: " + err.message + "\nกรุณาลองกดใหม่อีกครั้งครับ");
+        });
     }
   </script>
 </body>
